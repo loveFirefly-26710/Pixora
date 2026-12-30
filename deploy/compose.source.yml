@@ -1,0 +1,56 @@
+# Build the current checkout. Run from the repository root with --env-file deploy/.env.production.
+name: pixora-source
+services:
+  pixora:
+    image: pixora-local:${PIXORA_TAG:?set PIXORA_TAG}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    environment:
+      PIXORA_DATA_DIR: /data
+      PIXORA_DB_DRIVER: sqlite
+      PIXORA_DB_DSN: /data/pixora.db
+      PIXORA_BIND: "0.0.0.0:8080"
+      PIXORA_BASE_URL: "https://${PIXORA_DOMAIN:?set PIXORA_DOMAIN}"
+      PIXORA_TRUST_PROXY: "1"
+      PIXORA_SECURE_COOKIES: "true"
+      PIXORA_MASTER_KEY_FILE: /run/secrets/pixora_master
+      RUST_LOG: info
+    secrets:
+      - pixora_master
+    volumes:
+      - ./source-data:/data
+    expose:
+      - "8080"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PIXORA_DOMAIN: "${PIXORA_DOMAIN:?set PIXORA_DOMAIN}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      pixora:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  caddy_data:
+  caddy_config:
+secrets:
+  pixora_master:
+    file: ./pixora-master.key

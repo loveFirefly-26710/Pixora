@@ -1,3 +1,4 @@
+import { afterUpload } from "../core/links";
 /**
  * 上传队列引擎。
  *
@@ -17,22 +18,11 @@ import { ApiError, request } from "../core/api";
 import { extOf, normalizeExt } from "../core/format";
 import { getState, loadSite } from "../core/state";
 import {
-  loadUploadSettings,
   loadLocalUploadSettings,
-  saveUploadSettings,
+  saveLocalUploadSettings,
   type StoredUploadSettings,
 } from "../core/store";
 import type { HashCheck, UploadResult } from "../core/types";
-
-/**
- * 上传归属：管理员在用户视图里代目标用户上传时由页面设置。
- * 普通页面为 null，服务端按登录账号或访客账号处理。
- */
-let ownerUid: string | null = null;
-
-export function setUploadOwnerUid(uid: string | null): void {
-  ownerUid = uid;
-}
 
 /** 并发数只允许 1 / 2 / 4：再大对单账号上传限额和服务器都没有好处。 */
 export type Concurrency = 1 | 2 | 4;
@@ -362,7 +352,7 @@ export function folderTagsFromPath(relativePath: string | undefined): string[] {
 const WORKER_BASE: string = import.meta.url;
 
 function spawnWorker(file: string): Worker {
-  return new Worker(new URL(`./workers/${file}`, WORKER_BASE), { type: "module" });
+  return new Worker(new URL(`/workers/${file}`, WORKER_BASE), { type: "module" });
 }
 
 interface BridgeTask {
@@ -532,6 +522,12 @@ function effectiveQueueDepth(): number {
 
 
 class UploadQueue {
+  private readonly actor = getState().user?.uid;
+  constructor(private readonly ownerUid: string | null) {
+    if (ownerUid || !this.actor) return;
+    const saved = loadLocalUploadSettings(this.actor);
+    if (saved) this.settings = { ...saved, concurrency: Math.min(saved.concurrency, concurrencyCap()) };
+  }
   private items: QueueItem[] = [];
   private settings: StoredUploadSettings = {
     albumId: null,
@@ -552,7 +548,6 @@ class UploadQueue {
   private preflightBusy = false;
   /** 连续网络失败计数：用来判断「服务端是不是不在了」 */
   private networkFailures = 0;
-  private hydrated = false;
   private seq = 0;
   private hashBridge = new WorkerBridge("hash.worker.js");
   private thumbBridge = new WorkerBridge("thumb.worker.js");
@@ -817,7 +812,7 @@ class UploadQueue {
     this.emit({ kind: "state" });
     // 并发数调大后立刻把等待项铺开，不用等下一次进度事件
     this.pump();
-    void saveUploadSettings(this.settings);
+    if (!this.ownerUid && this.actor) saveLocalUploadSettings(this.actor, this.settings);
   }
 
   // ---- 生命周期 ----
@@ -838,7 +833,7 @@ class UploadQueue {
         tone: "info",
         text:
           failed > 0
-            ? `还有 ${failed} 张失败项，用「重试全部失败项」重新排队。`
+            ? `还有 ${failed} 张失败项，用「重试失败项」重新排队。`
             : needReselect > 0
               ? `有 ${needReselect} 张需要重新选择文件后才能继续。`
               : "没有可上传的图片：先把图片加进来。",
@@ -856,7 +851,7 @@ class UploadQueue {
     if (!this.running || this.paused) return;
     this.paused = true;
     this.emit({ kind: "state" });
-    this.emit({ kind: "notice", tone: "info", text: "已暂停：正在上传的那张会传完，后面的不再派发。" });
+    this.emit({ kind: "notice", tone: "info", text: "已暂停。正在传输的文件会继续完成，其余文件等待你继续上传。" });
   }
 
   resume(): void {
@@ -938,31 +933,20 @@ class UploadQueue {
     return removed;
   }
 
-  async hydrate(): Promise<void> {
-    if (this.hydrated) return;
-    this.hydrated = true;
-
-    // 只恢复上传设置（相册、标签、可见性、并发），不恢复上一次的条目：
-    // 待上传预览是「这次要传什么」的清单，刷新之后就该是空的。
-    // 传完的记录留在那里只会让人一张张点叉；成功的图本来也已经在相册里。
-    const settings = await loadUploadSettings();
-    const resolved = settings ?? loadLocalUploadSettings();
-    if (resolved) {
-      this.settings = { ...this.settings, ...resolved };
-      this.emit({ kind: "state" });
-    }
-  }
-
   // ---- 调度 ----
 
   private pump(): void {
+    if (this.actor !== getState().user?.uid) {
+      this.paused = true;
+      return;
+    }
     void this.pumpHash();
     // 预检要等用户点「开始上传」之后再发。
     //
     // 预检会告诉服务端「这些哈希已经有了」，界面随即把命中的项标成「已完成」。
     // 如果选完文件就预检，用户还没上传就能从徽标推断出图库里有什么。
     // 算哈希、做缩略图都在本机，不泄露任何信息，可以提前跑；只有这一步要等。
-    if (this.running) void this.pumpPreflight();
+    if (this.running && !this.paused) void this.pumpPreflight();
     void this.pumpThumbs();
     this.pumpUpload();
   }
@@ -1030,7 +1014,7 @@ class UploadQueue {
       for (const batch of chunk(hashes, chunkSize)) {
         const result = await request<HashCheck>("/blobs/exists", {
           json: { hashes: batch },
-          query: ownerUid ? { uid: ownerUid } : undefined,
+          query: this.ownerUid ? { uid: this.ownerUid } : undefined,
         });
         for (const hash of result.exist ?? []) exist.add(hash);
       }
@@ -1053,13 +1037,18 @@ class UploadQueue {
       // 未登录却撞上 401：站点多半刚把游客上传关掉，重拉站点信息后停队，
       // 别继续逐张试（本机白算哈希，服务端白收一堆请求）
       if (this.handleGuestRevoked(err)) return;
+      if (err instanceof ApiError && (err.code === "TERMS_REQUIRED" || err.code === "CONFLICT" || err.status===401 || err.status===403)) {
+        this.stop();
+        this.emit({kind:"error",error:err});
+        return;
+      }
       // 预检失败不阻塞主流程：照常上传，服务端靠 dedup 自己判重
       for (const item of candidates) item.checked = true;
       this.emit({ kind: "notice", tone: "warn", text: "预检失败，将逐张上传。" });
       this.emit({ kind: "error", error: publicUploadError(err) });
     } finally {
       this.preflightBusy = false;
-        this.pump();
+      this.pump();
     }
   }
 
@@ -1076,7 +1065,6 @@ class UploadQueue {
     );
     if (!next || !next.file) return;
     this.thumbBusy = true;
-    next.thumbTried = true;
     const file = next.file;
     try {
       if (this.thumbBridge.unavailable) throw new Error("Worker 不可用");
@@ -1104,6 +1092,7 @@ class UploadQueue {
         });
       }
     } finally {
+      next.thumbTried = true;
       this.thumbBusy = false;
       this.emitItem(next.id);
       this.pump();
@@ -1177,7 +1166,7 @@ class UploadQueue {
 
       const result = await request<UploadResult>("/upload", {
         form,
-        query: ownerUid ? { uid: ownerUid } : undefined,
+        query: this.ownerUid ? { uid: this.ownerUid } : undefined,
         signal: controller.signal,
         onProgress: (loaded, total) => {
           // 留 1% 给服务端处理阶段，避免进度条早早停在 100% 干等
@@ -1207,9 +1196,11 @@ class UploadQueue {
           text: `「${item.name}」远端存储暂时不可用，文件已保存到本地存储。`,
         });
       }
+      if (!this.ownerUid && this.actor === getState().user?.uid) afterUpload({...result,name:item.name});
       for (const hook of [...this.uploadedHooks]) hook(result);
     } catch (err) {
       if (controller.signal.aborted) {
+        if (this.active.get(item.id) !== controller) return;
         item.status = "ready";
         item.progress = 0;
         item.note = null;
@@ -1217,9 +1208,9 @@ class UploadQueue {
         this.handleFailure(item, err);
       }
     } finally {
-      this.active.delete(item.id);
+      if (this.active.get(item.id) === controller) this.active.delete(item.id);
       this.emitItem(item.id);
-        this.pump();
+      this.pump();
     }
   }
 
@@ -1273,7 +1264,7 @@ class UploadQueue {
         this.emit({
           kind: "notice",
           tone: "err",
-          text: "网络连接异常，已停止重试。请检查网络后点击「重试全部失败项」。",
+          text: "网络连接异常，已停止重试。请检查网络后点击「重试失败项」。",
         });
       }
     } else {
@@ -1294,7 +1285,7 @@ class UploadQueue {
    */
   private handleGuestRevoked(err: unknown): boolean {
     // 登录用户的 401 是「会话过期」，归 api.ts 那个统一处理器管
-    if (getState().user) return false;
+    if (this.actor || getState().user) return false;
     if (!(err instanceof ApiError) || err.status !== 401) return false;
     this.stop();
     if (this.guestClosed) return true;
@@ -1341,12 +1332,17 @@ class UploadQueue {
   }
 }
 
-/** 全局单例：页面之间来回切也只有一个队列，几种入口都进这里。 */
-let instance: UploadQueue | null = null;
+// 归属固定在队列实例上，切换代管对象时已排队的文件仍使用原目标。
+const queues = new Map<string, UploadQueue>();
 
-export function getUploadQueue(): UploadQueue {
-  instance ??= new UploadQueue();
-  return instance;
+export function getUploadQueue(ownerUid: string | null = null): UploadQueue {
+  const key = JSON.stringify([getState().user?.uid, ownerUid]);
+  let queue = queues.get(key);
+  if (!queue) {
+    queue = new UploadQueue(ownerUid);
+    queues.set(key, queue);
+  }
+  return queue;
 }
 
 export type { UploadQueue };

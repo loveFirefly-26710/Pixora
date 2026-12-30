@@ -16,7 +16,7 @@ set -u
 
 BASE="http://127.0.0.1:8099/api/v1"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DIR="$ROOT/target/smoke"
+DIR="${PIXORA_SMOKE_DIR:-$ROOT/target/smoke}"
 JAR="$DIR/cookies.txt"
 INSTALL_TOKEN="$(cat "$DIR/install.token" 2>/dev/null || true)"
 PASS=0
@@ -26,7 +26,12 @@ say() { printf '\n=== %s ===\n' "$1"; }
 ok() { PASS=$((PASS + 1)); printf '  ok   %s\n' "$1"; }
 bad() {
   FAIL=$((FAIL + 1))
-  printf '  FAIL %s\n     %s\n' "$1" "$2"
+  # 会话、安装、令牌和分享接口都可能返回凭证。只保留状态码与用例描述。
+  if [[ "$2" =~ ^[0-9]{3}$ ]]; then
+    printf '  FAIL %s (HTTP %s)\n' "$1" "$2"
+  else
+    printf '  FAIL %s\n' "$1"
+  fi
 }
 
 # 冒烟要直查库（发件箱、验证码、模板、账号历史）。默认按 CI 的 SQLite 布局读
@@ -74,7 +79,7 @@ db_future_stamp() {
 expect() {
   case "$3" in
     *"$2"*) ok "$1" ;;
-    *) bad "$1" "期望包含 [$2]，实际：$(printf '%s' "$3" | head -c 300)" ;;
+    *) bad "$1" "" ;;
   esac
 }
 
@@ -107,10 +112,21 @@ req() {
   fi
 }
 
-# 取信封里 data 下的字段：jq_get "['user']['used_bytes']"
+# 只解析固定的字段名和数组下标，例如 user.id 或 0.uid。
 jq_get() {
-  python -c "import json,sys; d=json.load(sys.stdin)['data']; print(eval('d' + sys.argv[1]))" "$1" 2>/dev/null
+  python -c 'import json,sys
+value=json.load(sys.stdin)["data"]
+for key in sys.argv[1].split("."):
+    value=value[int(key) if key.isdigit() else key]
+print(value)' "$1" 2>/dev/null
 }
+
+# 安装口令必须同时匹配一次性测试目录与当前端口，确认后才清理 Cookie、写库。
+if [ -z "$INSTALL_TOKEN" ] || ! curl -fsS --max-time 10 -H "X-Install-Token: $INSTALL_TOKEN" "$BASE/install/status" |
+  python -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["data"]["installed"] is False else 1)' 2>/dev/null; then
+  printf '%s\n' '需要全新测试实例，请核对 8099 端口与 PIXORA_SMOKE_DIR 中的安装令牌。' >&2
+  exit 2
+fi
 
 mkdir -p "$DIR"
 rm -f "$JAR"
@@ -132,6 +148,7 @@ out=$(post POST /install/site site.json)
 expect "站点步骤" '"ok":true' "$out"
 out=$(req POST /install/finish '{}')
 expect "完成安装" '"login_url"' "$out"
+INSTALL_TOKEN=""
 
 say "登录与站点信息"
 out=$(post POST /auth/login admin.json)
@@ -150,8 +167,8 @@ say "暂停注册：对外只说暂停，开关与自动关闭状态一致"
 # 容量自动关闭会把系统设置里的注册开关一起翻成关闭（管理员看到的必须与真实状态一致）。
 # 这条不变式在任何磁盘占用下都成立，所以在这里断言它而不是断言具体占用率
 out=$(req GET /admin/settings)
-AUTO_CLOSED=$(printf '%s' "$out" | jq_get "['site']['register_auto_closed']")
-REG_ENABLED=$(printf '%s' "$out" | jq_get "['site']['register_enabled']")
+AUTO_CLOSED=$(printf '%s' "$out" | jq_get "site.register_auto_closed")
+REG_ENABLED=$(printf '%s' "$out" | jq_get "site.register_enabled")
 if [ "$AUTO_CLOSED" = "True" ] && [ "$REG_ENABLED" = "False" ]; then
   ok "自动关闭时注册开关同步为关闭"
 elif [ "$AUTO_CLOSED" = "False" ] && [ "$REG_ENABLED" = "True" ]; then
@@ -189,7 +206,7 @@ expect "注册开关已是打开" '"register_enabled":true' "$out"
 # 覆盖标记只在「占用高于恢复阈值」时需要立着：它的作用是压住自动关闭，
 # 占用本来就是 0 时按设计会立刻清掉（没有什么要压的）。所以这里如实分两路断言，
 # 免得把机器磁盘占用写进断言里
-PERCENT=$(printf '%s' "$out" | jq_get "['site']['register_auto_close']['percent']")
+PERCENT=$(printf '%s' "$out" | jq_get "site.register_auto_close.percent")
 if awk "BEGIN{exit !(${PERCENT:-0} > 0)}"; then
   expect "覆盖标记立起来了（当前占用 ${PERCENT}%）" '"register_auto_close_override":true' "$out"
 else
@@ -200,6 +217,9 @@ if printf '%s' "$out" | grep -q '"register_auto_closed":true'; then
 else
   ok "闩锁已解除"
 fi
+out=$(curl -s "$BASE/site")
+expect "未配邮箱白名单时关闭注册" '"registration_open":false' "$out"
+out=$(req PUT /admin/settings '{"site":{"email_domains":"example.com,pixora.test"}}')
 out=$(curl -s "$BASE/site")
 expect "站点信息里注册已开放" '"registration_open":true' "$out"
 
@@ -260,7 +280,11 @@ JSON
 out=$(post POST /admin/terms t1.json)
 expect "新建并发布 v1.0" '"version":"v1.0"' "$out"
 expect "列表带回正文" '第一条 冒烟测试条款' "$out"
-TERMS_ID=$(printf '%s' "$out" | jq_get "['id']")
+TERMS_ID=$(printf '%s' "$out" | jq_get "id")
+out=$(req POST /blobs/exists '{"hashes":[]}')
+expect "未同意条款时预检被拒" 'TERMS_REQUIRED' "$out"
+out=$(req POST /terms/consent "{\"version_id\":$TERMS_ID}")
+expect "管理员同意当前生效版本" '"agreed_at"' "$out"
 
 body t2.json <<'JSON'
 {"version":"v1.0","title":"服务条款","body":"重复版本号","status":"draft"}
@@ -279,7 +303,7 @@ body t4.json <<'JSON'
 JSON
 out=$(post POST /admin/terms t4.json)
 expect "新建 v0.9 草稿" '"version":"v0.9"' "$out"
-DRAFT_ID=$(printf '%s' "$out" | jq_get "['id']")
+DRAFT_ID=$(printf '%s' "$out" | jq_get "id")
 
 body t5.json <<'JSON'
 {"version":"v0.9","body":"历史版本也能修订"}
@@ -320,11 +344,11 @@ expect "单批上限改回 1000" '"ok":true' "$out"
 
 say "Token：过期挡位与硬删除"
 body tok.json <<'JSON'
-{"name":"冒烟令牌","scopes":["upload"],"expires_in_days":90}
+{"name":"冒烟令牌","scopes":["v2:upload"],"expires_in_days":90}
 JSON
 out=$(post POST /me/tokens tok.json)
 expect "建令牌" '"token"' "$out"
-TOKEN_ID=$(printf '%s' "$out" | jq_get "['id']")
+TOKEN_ID=$(printf '%s' "$out" | jq_get "id")
 out=$(req DELETE "/me/tokens/$TOKEN_ID?hard=true")
 expect "硬删除生效" '"deleted":1' "$out"
 out=$(req GET /me/tokens)
@@ -335,10 +359,10 @@ esac
 
 say "Token 改名"
 body tok2.json <<'JSON'
-{"name":"改名前的名字","scopes":["upload"]}
+{"name":"改名前的名字","scopes":["v2:upload"]}
 JSON
 out=$(post POST /me/tokens tok2.json)
-RENAME_ID=$(printf '%s' "$out" | jq_get "['id']")
+RENAME_ID=$(printf '%s' "$out" | jq_get "id")
 body tok3.json <<'JSON'
 {"name":"改名后的名字"}
 JSON
@@ -358,7 +382,7 @@ printf '冒烟' > "$DIR/tags.txt"
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)" \
   -F "file=@$DIR/up.png" -F "visibility=public" -F "original_name=smoke.png" -F "tags=<$DIR/tags.txt")
 expect "审核不可用仍能上传" '"url"' "$out"
-IMAGE_ID=$(printf '%s' "$out" | jq_get "['id']")
+IMAGE_ID=$(printf '%s' "$out" | jq_get "id")
 expect "标签是中文也没问题" '冒烟' "$out"
 
 say "存储落点：换到数据库内驱动，字节进库、不落磁盘"
@@ -367,7 +391,7 @@ body backend.json <<'JSON'
 {"driver":"database","label":"库内测试"}
 JSON
 out=$(post POST /admin/storage/backends backend.json)
-BACKEND_ID=$(printf '%s' "$out" | jq_get "['id']")
+BACKEND_ID=$(printf '%s' "$out" | jq_get "id")
 if [ -z "$BACKEND_ID" ]; then
   bad "建数据库后端" "$out"
 else
@@ -381,7 +405,7 @@ else
   python "$ROOT/scripts/make-test-png.py" "$DIR/placement.png" 48
   out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)"     -F "file=@$DIR/placement.png" -F "thumb=@$DIR/placement.png" -F "visibility=private"     -F "original_name=placement.png")
   expect "上传成功（带缩略图）" '"url"' "$out"
-  PLACED_ID=$(printf '%s' "$out" | jq_get "['id']")
+  PLACED_ID=$(printf '%s' "$out" | jq_get "id")
 
   after_files=$(find "$DIR/blobs" -type f 2>/dev/null | wc -l)
   if [ "$before_files" = "$after_files" ]; then
@@ -400,7 +424,7 @@ rows = json.load(sys.stdin)['data']['distribution']
 print(next((r['count'] for r in rows if r['driver'] == 'database'), -1))
 " 2>/dev/null)
   [ "$DIST_COUNT" = "1" ] && ok "一张图 + 一个缩略图 = 1 张（不是 2）" || bad "张数该是 1" "count=$DIST_COUNT"
-  PENDING=$(printf '%s' "$out" | jq_get "['pending']['count']")
+  PENDING=$(printf '%s' "$out" | jq_get "pending.count")
   [ "$PENDING" = "0" ] && ok "没有待回收" || bad "刚传完不该有孤儿" "pending=$PENDING"
 
   say "还挂着实体时不许删后端"
@@ -409,10 +433,10 @@ print(next((r['count'] for r in rows if r['driver'] == 'database'), -1))
 
   say "删图后分布立刻回到 0，回收之后字节消失"
   # 前面的用例还留着一张公开图，所以基准取在这里：删掉这一张之后应当正好少一张
-  base_total=$(req GET /admin/storage | jq_get "['totals']['count']")
+  base_total=$(req GET /admin/storage | jq_get "totals.count")
   req DELETE "/images/$PLACED_ID" > /dev/null
   out=$(req GET /admin/storage)
-  BINNED=$(printf '%s' "$out" | jq_get "['binned']['count']")
+  BINNED=$(printf '%s' "$out" | jq_get "binned.count")
   [ "$BINNED" = "1" ] && ok "那张图在「回收站」一行里" || bad "回收站张数该是 1" "binned=$BINNED"
   # 驱动行不存在就是 0 张：没有在用内容的后端不会出现在分布里
   DIST_COUNT=$(printf '%s' "$out" | python -c "
@@ -425,12 +449,12 @@ print(next((r['count'] for r in rows if r['driver'] == 'database'), 0))
   # 彻底删除：引用归零的实体当场回收，不留「待回收」等人点
   req POST /recycle/images/purge "{\"ids\":[$PLACED_ID]}" > /dev/null
   out=$(req GET /admin/storage)
-  PENDING=$(printf '%s' "$out" | jq_get "['pending']['count']")
+  PENDING=$(printf '%s' "$out" | jq_get "pending.count")
   [ "$PENDING" = "0" ] && ok "彻底删除后没有「待回收」残留" || bad "不该留下待回收" "pending=$PENDING"
   out=$(req POST /admin/storage/gc '{}')
   expect "立即回收入口仍然可用（兜底）" '"removed"' "$out"
   out=$(req GET /admin/storage)
-  DB_ROWS=$(printf '%s' "$out" | jq_get "['totals']['count']")
+  DB_ROWS=$(printf '%s' "$out" | jq_get "totals.count")
   EXPECTED=$((base_total - 1))
   [ "$DB_ROWS" = "$EXPECTED" ] && ok "合计张数比删之前少了 1（$base_total → $DB_ROWS）" || bad "合计该是 $EXPECTED" "count=$DB_ROWS"
 
@@ -452,7 +476,7 @@ if [ -z "$DEFAULT_ALBUM" ]; then
 else
   ok "默认相册存在（id=$DEFAULT_ALBUM）"
   out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)"     -F "file=@$DIR/up.png" -F "visibility=private" -F "original_name=no-album.png")
-  NO_ALBUM_ID=$(printf '%s' "$out" | jq_get "['id']")
+  NO_ALBUM_ID=$(printf '%s' "$out" | jq_get "id")
   out=$(curl -s -b "$JAR" "$BASE/images?album_id=$DEFAULT_ALBUM&per_page=50")
   case "$out" in
     *placement.png*|*"no-album"*|*'"id":'*) ok "默认相册里能查到这张图" ;;
@@ -462,16 +486,16 @@ else
 fi
 
 say "回收站计入额度，彻底删除才释放"
-before=$(req GET /me | jq_get "['user']['used_bytes']")
+before=$(req GET /me | jq_get "user.used_bytes")
 req DELETE "/images/$IMAGE_ID" > /dev/null
-after_delete=$(req GET /me | jq_get "['user']['used_bytes']")
+after_delete=$(req GET /me | jq_get "user.used_bytes")
 if [ "$before" = "$after_delete" ]; then
   ok "进回收站不减少额度（$before）"
 else
   bad "进回收站不该减少额度" "before=$before after=$after_delete"
 fi
 req POST /recycle/images/purge "{\"ids\":[$IMAGE_ID]}" > /dev/null
-after_purge=$(req GET /me | jq_get "['user']['used_bytes']")
+after_purge=$(req GET /me | jq_get "user.used_bytes")
 if [ "$after_purge" -lt "$before" ]; then
   ok "彻底删除后释放额度（$before → $after_purge）"
 else
@@ -485,28 +509,27 @@ before_files=$(find "$DIR/blobs" -type f 2>/dev/null | wc -l)
 python "$ROOT/scripts/make-test-png.py" "$DIR/reclaim.png" 56
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)" \
   -F "file=@$DIR/reclaim.png" -F "visibility=private" -F "original_name=reclaim.png")
-RECLAIM_ID=$(printf '%s' "$out" | jq_get "['id']")
+RECLAIM_ID=$(printf '%s' "$out" | jq_get "id")
 after_upload=$(find "$DIR/blobs" -type f 2>/dev/null | wc -l)
 [ "$after_upload" -gt "$before_files" ] && ok "本地驱动上传后磁盘上有文件" || bad "本地驱动该往磁盘写" "before=$before_files after=$after_upload"
 req DELETE "/images/$RECLAIM_ID" > /dev/null
 out=$(req GET /admin/storage)
-PENDING=$(printf '%s' "$out" | jq_get "['pending']['count']")
+PENDING=$(printf '%s' "$out" | jq_get "pending.count")
 [ "$PENDING" = "0" ] && ok "进回收站不算待回收（文件要留着恢复）" || bad "回收站里的文件不该进待回收" "pending=$PENDING"
 req POST /recycle/images/purge "{\"ids\":[$RECLAIM_ID]}" > /dev/null
 after_purge_files=$(find "$DIR/blobs" -type f 2>/dev/null | wc -l)
 [ "$after_purge_files" = "$before_files" ] && ok "彻底删除当场删掉物理文件（$after_upload → $after_purge_files）" || bad "彻底删除该当场删文件" "before=$before_files after=$after_purge_files"
 out=$(req GET /admin/storage)
-PENDING=$(printf '%s' "$out" | jq_get "['pending']['count']")
+PENDING=$(printf '%s' "$out" | jq_get "pending.count")
 [ "$PENDING" = "0" ] && ok "彻底删除后没有「待回收」残留" || bad "不该留下待回收" "pending=$PENDING"
 
 say "条款：删除是真删，同意记录一起走"
-out=$(req POST /terms/consent "{\"version_id\":$TERMS_ID}")
-expect "管理员同意当前生效版本" '"agreed_at"' "$out"
 body t6.json <<'JSON'
 {"version":"v1.1","title":"服务条款","body":"第二版正文：放宽了上传限制的说明。","status":"active"}
 JSON
 out=$(post POST /admin/terms t6.json)
 expect "发布 v1.1（v1.0 归档）" '"version":"v1.1"' "$out"
+NEXT_TERMS_ID=$(printf '%s' "$out" | jq_get "id")
 out=$(req GET /admin/terms)
 expect "归档版本带着 1 条同意记录" '"consent_count":1' "$out"
 out=$(req DELETE "/admin/terms/$TERMS_ID")
@@ -518,9 +541,12 @@ case "$out" in
   *) ok "删除后列表里没有 v1.0" ;;
 esac
 
+out=$(req POST /terms/consent "{\"version_id\":$NEXT_TERMS_ID}")
+expect "测试账号同意当前生效版本" '"agreed_at"' "$out"
+
 say "免登录切换用户与切回"
 out=$(req POST /admin/users '{"email":"user@pixora.test","password":"Smoke-Test-2026x"}')
-USER_ID=$(printf '%s' "$out" | jq_get "['user']['id']")
+USER_ID=$(printf '%s' "$out" | jq_get "user.id")
 if [ -z "$USER_ID" ]; then
   out=$(req GET "/admin/users?per_page=50")
   USER_ID=$(printf '%s' "$out" | python -c "
@@ -549,6 +575,8 @@ out=$(req PUT "/admin/ratelimit/users/$USER_UID" '{"max_batch_size":2}')
 expect "给这个用户把单批上限压到 2" '"ok":true' "$out"
 out=$(req POST "/admin/users/$USER_ID/impersonate" '{}')
 expect "再次切换到该用户" 'user@pixora.test' "$out"
+out=$(req POST /terms/consent "{\"version_id\":$NEXT_TERMS_ID}")
+expect "测试账号同意当前生效版本" '"agreed_at"' "$out"
 out=$(req POST /blobs/exists "{\"hashes\":[$(hashes 3)]}")
 expect "他的 3 个哈希预检照常返回" '"missing"' "$out"
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload/batch" -H "X-CSRF-Token: $(csrf)" \
@@ -575,7 +603,7 @@ expect "恢复账号" '"status":"active"' "$out"
 say "安装账号：其他管理员动不了"
 # 冒烟实例里管理员就是安装时创建的那个，另建一个管理员来试
 out=$(req POST /admin/users '{"email":"admin2@pixora.test","password":"Smoke-Test-2026x","role":"admin"}')
-ADMIN2_ID=$(printf '%s' "$out" | jq_get "['user']['id']")
+ADMIN2_ID=$(printf '%s' "$out" | jq_get "user.id")
 out=$(req POST "/admin/users/$ADMIN2_ID/impersonate" '{}')
 expect "切到第二个管理员" 'admin2@pixora.test' "$out"
 out=$(req PATCH /admin/users/1 '{"email":"hijack@example.com"}')
@@ -585,7 +613,7 @@ expect "改不了安装账号的角色" '安装时创建的管理员' "$out"
 out=$(req DELETE "/admin/users/1?confirm=admin@pixora.test")
 expect "删不掉安装账号" '安装时创建的管理员' "$out"
 out=$(req POST "/admin/users/1/impersonate" '{}')
-expect "切不进安装账号" '安装时创建的管理员' "$out"
+expect "禁止嵌套切换" '请使用管理员本人的网页登录会话切换账号' "$out"
 out=$(req POST /admin/impersonate/stop '{}')
 expect "切回安装账号" 'admin@pixora.test' "$out"
 out=$(req GET /me)
@@ -596,10 +624,12 @@ expect "安装账号可以改自己" '"email":"admin@pixora.test"' "$out"
 
 say "删除账号：连着数据和文件一起清"
 out=$(req POST /admin/users '{"email":"doomed@pixora.test","password":"Smoke-Test-2026x"}')
-DOOMED_ID=$(printf '%s' "$out" | jq_get "['user']['id']")
-DOOMED_UID=$(printf '%s' "$out" | jq_get "['user']['uid']")
+DOOMED_ID=$(printf '%s' "$out" | jq_get "user.id")
+DOOMED_UID=$(printf '%s' "$out" | jq_get "user.uid")
 out=$(req POST "/admin/users/$DOOMED_ID/impersonate" '{}')
 expect "切到待删账号" 'doomed@pixora.test' "$out"
+out=$(req POST /terms/consent "{\"version_id\":$NEXT_TERMS_ID}")
+expect "测试账号同意当前生效版本" '"agreed_at"' "$out"
 python "$ROOT/scripts/make-test-png.py" "$DIR/doomed.png" 72
 files_before=$(find "$DIR/blobs" -type f 2>/dev/null | wc -l)
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)" \
@@ -649,9 +679,12 @@ out=$(req PUT /admin/settings '{"site":{"email_domains":""}}')
 expect "清空白名单" '"ok":true' "$out"
 out=$(req GET /site)
 case "$out" in
-  *'"register_email_domains":[]'*) ok "清空后不限域名" ;;
+  *'"register_email_domains":[]'*) ok "清空后无允许域名" ;;
   *) bad "清空后该是空清单" "$out" ;;
 esac
+
+expect "清空白名单后拒绝注册" '"registration_open":false' "$out"
+out=$(req PUT /admin/settings '{"site":{"email_domains":"example.com,pixora.test"}}')
 
 say "密码重置：邮件带链接，管理员设密码要强制改"
 out=$(req POST "/admin/users/$USER_ID/password-reset-mail")
@@ -718,13 +751,13 @@ print(str(value % 1000000).zfill(6))
 PY
 }
 out=$(req POST /me/totp '{"action":"setup"}')
-SECRET=$(printf '%s' "$out" | jq_get "['secret']")
+SECRET=$(printf '%s' "$out" | jq_get "secret")
 [ -n "$SECRET" ] && ok "生成二次验证密钥" || bad "该拿得到密钥" "$out"
 out=$(req POST /me/totp "{\"action\":\"enable\",\"code\":\"$(totp_code "$SECRET")\"}")
 expect "用动态码开启" '"enabled":true' "$out"
 # 开启的同时就把恢复码交出来：验证器丢了的时候那是唯一的进门凭据
 expect "开启时发一组恢复码" '"codes"' "$out"
-CODES=$(printf '%s' "$out" | jq_get "['codes'][0]")
+CODES=$(printf '%s' "$out" | jq_get "codes.0")
 [ -n "$CODES" ] && ok "恢复码非空" || bad "该有一组恢复码" "$out"
 out=$(req GET /me/recovery-codes)
 expect "剩余数量与刚发的一组对得上" '"remaining":8' "$out"
@@ -795,7 +828,7 @@ expect "清得掉" '"avatar":null' "$out"
 # 上传当头像：走普通上传，落进默认相册并打上 avatar 标签
 python "$ROOT/scripts/make-test-png.py" "$DIR/face.png" 96
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)"   -F "file=@$DIR/face.png" -F "tags=avatar" -F "visibility=private" -F "original_name=avatar.png")
-URL=$(printf '%s' "$out" | jq_get "['url']")
+URL=$(printf '%s' "$out" | jq_get "url")
 [ -n "$URL" ] && ok "头像图上传成功" || bad "头像该传得上去" "$out"
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)"   -F "file=@$DIR/face.png" -F "tags=avatar" -F "visibility=private" -F "original_name=avatar-again.png")
 expect "同一张再传一次命中去重" '"dedup":true' "$out"
@@ -806,7 +839,7 @@ expect "上传结果直接当头像" '"avatar":"/images/' "$out"
 
 say "登录第二步：两种码，默认动态码"
 out=$(req POST /me/totp '{"action":"setup"}')
-SECRET=$(printf '%s' "$out" | jq_get "['secret']")
+SECRET=$(printf '%s' "$out" | jq_get "secret")
 out=$(req POST /me/totp "{\"action\":\"enable\",\"code\":\"$(totp_code "$SECRET")\"}")
 expect "开启二次验证" '"enabled":true' "$out"
 
@@ -833,11 +866,11 @@ expect "关闭二次验证，后面的用例接着跑" '"enabled":false' "$out"
 say "图片归属：默认相册兜底，没有「未分类」"
 out=$(req POST /albums '{"name":"smoke-target","visibility":"private"}')
 # 建相册返回的就是相册本身（不是 {album: …}）
-TARGET_ALBUM=$(printf '%s' "$out" | jq_get "['id']")
+TARGET_ALBUM=$(printf '%s' "$out" | jq_get "id")
 [ -n "$TARGET_ALBUM" ] && ok "建一个目标相册" || bad "该建得出来" "$out"
 python "$ROOT/scripts/make-test-png.py" "$DIR/move.png" 40
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)"   -F "file=@$DIR/move.png" -F "visibility=private" -F "original_name=move.png")
-MOVE_ID=$(printf '%s' "$out" | jq_get "['id']")
+MOVE_ID=$(printf '%s' "$out" | jq_get "id")
 out=$(req GET "/images?ids=$MOVE_ID")
 expect "新图落在默认相册" '默认相册' "$out"
 out=$(req POST /images/batch "{\"action\":\"move\",\"ids\":[$MOVE_ID],\"album_id\":$TARGET_ALBUM}")
@@ -859,7 +892,7 @@ expect "生效值下发到 5" '"max_concurrent_uploads":5' "$out"
 out=$(req PUT /admin/ratelimit '{"max_concurrent_uploads":4}')
 expect "改回 4" '"ok":true' "$out"
 
-say "游客上传：开关、访客账号、来源留痕"
+say "上传要求登录，保留旧站访客账号保护"
 out=$(req PUT /admin/settings '{"site":{"require_login_to_upload":true}}')
 expect "先关掉游客上传" '"ok":true' "$out"
 # 未登录上传：关着时 401
@@ -872,27 +905,22 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/blobs/exists" \
 [ "$code" = "401" ] && ok "游客上传关着时未登录预检被拒（401）" || bad "该回 401" "code=$code"
 
 out=$(req PUT /admin/settings '{"site":{"require_login_to_upload":false}}')
-expect "打开游客上传" '"ok":true' "$out"
-# /site 这时要给访客发一个 CSRF Cookie，并下发访客额度
-curl -s -D "$DIR/guest-head.txt" -c "$DIR/jar-guest.txt" "$BASE/site" > "$DIR/guest-site.json"
-grep -qi "pixora_csrf" "$DIR/guest-head.txt" && ok "访客拿到 CSRF Cookie"   || bad "该给访客发 CSRF Cookie" "$(head -c 120 "$DIR/guest-head.txt")"
-expect "下发访客额度" '"guest_upload"' "$(cat "$DIR/guest-site.json")"
+expect "兼容旧站设置写入" '"ok":true' "$out"
+# 旧站曾允许匿名上传。旧配置、访客 Cookie 均不能恢复这项权限。
+curl -s -c "$DIR/jar-guest.txt" "$BASE/site" > "$DIR/guest-site.json"
+expect "不下发游客上传权限" '"guest_upload":null' "$(cat "$DIR/guest-site.json")"
 GUEST_CSRF=$(grep -o 'pixora_csrf[[:space:]]*[^[:space:]]*' "$DIR/jar-guest.txt" | awk '{print $NF}' | tail -1)
-python "$ROOT/scripts/make-test-png.py" "$DIR/guest.png" 64
-out=$(curl -s -b "$DIR/jar-guest.txt" -c "$DIR/jar-guest.txt" -X POST "$BASE/upload"   -H "X-CSRF-Token: $GUEST_CSRF" -H "User-Agent: SmokeGuest/1.0"   -F "file=@$DIR/guest.png" -F "visibility=private" -F "original_name=guest.png")
-expect "未登录也能传上去" '"url"' "$out"
-GUEST_IMAGE=$(printf '%s' "$out" | jq_get "['id']")
-expect "去重标记与登录用户一致" '"dedup"' "$out"
-# 归属与来源：图片挂在访客账号下，IP 与终端都记下了
-GUEST_ROW="$(db_scalar "SELECT u.uid FROM images i JOIN users u ON u.id = i.owner_id WHERE i.id = $GUEST_IMAGE")|$(db_scalar "SELECT u.email FROM images i JOIN users u ON u.id = i.owner_id WHERE i.id = $GUEST_IMAGE")|$(db_scalar "SELECT COALESCE(i.upload_ip, '') FROM images i WHERE i.id = $GUEST_IMAGE")|$(db_scalar "SELECT COALESCE(i.upload_agent, '') FROM images i WHERE i.id = $GUEST_IMAGE")"
-case "$GUEST_ROW" in
-  0000*SmokeGuest/1.0) ok "挂在访客账号下，IP 与终端都记下了（$GUEST_ROW）" ;;
-  *) bad "该挂到访客账号并记录来源" "$GUEST_ROW" ;;
-esac
+for path in upload upload/batch; do
+  out=$(curl -s -b "$DIR/jar-guest.txt" -X POST "$BASE/$path" -H "X-CSRF-Token: $GUEST_CSRF" -F "file=@$DIR/up.png")
+  expect "旧版开关不允许匿名 $path" 'UNAUTHORIZED' "$out"
+done
+out=$(curl -s -b "$DIR/jar-guest.txt" -X POST "$BASE/blobs/exists" -H "X-CSRF-Token: $GUEST_CSRF" -H 'Content-Type: application/json' -d '{"hashes":[]}')
+expect "旧版开关不允许匿名预检" 'UNAUTHORIZED' "$out"
+expect "拒绝上传未创建账号" '0' "$(db_scalar "SELECT COUNT(*) FROM users WHERE uid='0000'")"
+# 模拟升级前已经存在的系统账号，继续验证其保护规则。
+db_exec "INSERT INTO users (uid,email,password_hash,role,status,created_at) VALUES ('0000','visitor@pixora.invalid','!','user','active','$(db_now_stamp)')"
 out=$(req GET "/images?uid=0000")
-expect "管理员能翻到访客的照片" '"total":' "$out"
-# 上面那次上传客户端填的是 private：访客只有公开一种，服务端按账号定
-expect "访客上传被强制公开" '"visibility":"public"' "$out"
+expect "管理员可以查看旧访客图库" '"total":' "$out"
 
 # 访客账号不接受登录：它是游客上传的归属地，不是给人用的账号
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/auth/login" \
@@ -902,7 +930,7 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/auth/login" \
 # 管理端把它标出来，改密码 / 改角色 / 切换登录一概拒绝（配额与处置不受影响）
 out=$(req GET "/admin/users?query=0000")
 expect "用户列表标出访客账号" '"guest":true' "$out"
-GUEST_ID=$(printf '%s' "$out" | jq_get "[0]['id']")
+GUEST_ID=$(printf '%s' "$out" | jq_get "0.id")
 for attempt in '{"password":"Visitor-Login-2026x"}' '{"role":"admin"}'; do
   out=$(req PATCH "/admin/users/$GUEST_ID" "$attempt")
   expect "管理员改访客账号的密码/角色被拒（$attempt）" '访客账号是系统账号' "$out"
@@ -919,7 +947,7 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -c "$JAR" -X POST \
 [ "$code" = "403" ] && ok "不能切换登录到访客账号（403）" || bad "该回 403" "code=$code"
 # 也不能删：删了等于把全站游客的图一次性清空
 code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -c "$JAR" -X DELETE \
-  "$BASE/admin/users/$GUEST_ID?confirm=visitor%40pixora.invalid" -H "X-CSRF-Token: $(csrf)")
+  "$BASE/admin/users/$GUEST_ID?confirm=visitor-bucket%40pixora.test" -H "X-CSRF-Token: $(csrf)")
 [ "$code" = "403" ] && ok "访客账号不能被删除（403）" || bad "该回 403" "code=$code"
 out=$(req GET "/admin/users?query=0000")
 expect "被拒之后访客账号还在" '"total":1' "$out"
@@ -943,8 +971,8 @@ open(sys.argv[1], "wb").write(
 PY
 out=$(cat "$DIR/thumb.webp" | curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)" -F "file=@$DIR/up.png" -F "thumb=@-;type=image/webp" -F "visibility=public" -F "original_name=thumb-check.png")
 expect "带缩略图上传成功" '"thumb_url"' "$out"
-THUMB_URL=$(printf '%s' "$out" | jq_get "['thumb_url']")
-ORIG_URL=$(printf '%s' "$out" | jq_get "['url']")
+THUMB_URL=$(printf '%s' "$out" | jq_get "thumb_url")
+ORIG_URL=$(printf '%s' "$out" | jq_get "url")
 THUMB_TYPE=$(curl -s -o /dev/null -w '%{content_type}' "$THUMB_URL")
 THUMB_SIZE=$(curl -s -o /dev/null -w '%{size_download}' "$THUMB_URL")
 ORIG_SIZE=$(curl -s -o /dev/null -w '%{size_download}' "$ORIG_URL")
@@ -962,7 +990,7 @@ say "缩略图重算：老图按新尺寸重来"
 python "$ROOT/scripts/make-test-png.py" "$DIR/big.png" 800
 out=$(cat "$DIR/thumb.webp" | curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)" -F "file=@$DIR/big.png" -F "thumb=@-;type=image/webp" -F "visibility=public" -F "original_name=big-thumb.png")
 expect "带旧缩略图上传" '"thumb_url"' "$out"
-BIG_THUMB=$(printf '%s' "$out" | jq_get "['thumb_url']")
+BIG_THUMB=$(printf '%s' "$out" | jq_get "thumb_url")
 BIG_BEFORE_TYPE=$(curl -s -o /dev/null -w '%{content_type}' "$BIG_THUMB")
 BIG_BEFORE_SIZE=$(curl -s -o /dev/null -w '%{size_download}' "$BIG_THUMB")
 case "$BIG_BEFORE_TYPE" in
@@ -990,18 +1018,18 @@ say "同一份内容复用：不在图库里留第二份（头像那套）"
 python "$ROOT/scripts/make-test-png.py" "$DIR/reuse.png" 104
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)" \
   -F "file=@$DIR/reuse.png" -F "visibility=private" -F "original_name=reuse-a.png")
-FIRST_ID=$(printf '%s' "$out" | jq_get "['id']")
+FIRST_ID=$(printf '%s' "$out" | jq_get "id")
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)" \
   -F "file=@$DIR/reuse.png" -F "visibility=private" -F "tags=avatar" \
   -F "reuse_existing=1" -F "original_name=reuse-b.png")
 expect "带上复用开关" '"reused":true' "$out"
-REUSED_ID=$(printf '%s' "$out" | jq_get "['id']")
+REUSED_ID=$(printf '%s' "$out" | jq_get "id")
 [ -n "$FIRST_ID" ] && [ "$FIRST_ID" = "$REUSED_ID" ] \
   && ok "复用指回图库里那一张（id=$FIRST_ID）" \
   || bad "该指回已有那张" "first=$FIRST_ID reused=$REUSED_ID"
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)" \
   -F "file=@$DIR/reuse.png" -F "visibility=private" -F "original_name=reuse-c.png")
-THIRD_ID=$(printf '%s' "$out" | jq_get "['id']")
+THIRD_ID=$(printf '%s' "$out" | jq_get "id")
 [ "$THIRD_ID" != "$FIRST_ID" ] \
   && ok "不带开关时仍是新的一条记录" \
   || bad "普通上传该是新记录" "id=$THIRD_ID"
@@ -1011,7 +1039,7 @@ out=$(req PUT /admin/settings '{"security":{"hotlink_enabled":true,"hotlink_allo
 expect "开启防盗链" '"ok":true' "$out"
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)" \
   -F "file=@$DIR/up.png" -F "visibility=public" -F "original_name=hotlink.png")
-URL=$(printf '%s' "$out" | jq_get "['url']")
+URL=$(printf '%s' "$out" | jq_get "url")
 if [ -n "$URL" ]; then
   PATH_ONLY=$(printf '%s' "$URL" | sed 's#http://127.0.0.1:8099##')
   code=$(curl -s -o /dev/null -w '%{http_code}' -H "Referer: https://evil.example.net/thread" "http://127.0.0.1:8099$PATH_ONLY")
@@ -1085,7 +1113,7 @@ python "$ROOT/scripts/make-test-png.py" "$DIR/avatar-clean.png" 120
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)" -F "file=@$DIR/avatar-clean.png" -F "tags=avatar" -F "visibility=private" -F "original_name=avatar-clean.png")
 expect "传一张当头像的图" '"url"' "$out"
 files_after_upload=$(find "$DIR/blobs" -type f 2>/dev/null | wc -l)
-AVATAR_DIRECT=$(printf '%s' "$out" | jq_get "['url']")
+AVATAR_DIRECT=$(printf '%s' "$out" | jq_get "url")
 out=$(req PATCH /me "{\"avatar\":\"$AVATAR_DIRECT\"}")
 expect "设为头像（站内直链折成相对路径）" '"avatar":"/images/' "$out"
 out=$(req PATCH /me '{"avatar":"https://example.com/me.png"}')
@@ -1101,7 +1129,7 @@ out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csr
 expect "先存一份在相册里" '"url"' "$out"
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)" -F "file=@$DIR/avatar-shared.png" -F "tags=avatar" -F "visibility=private" -F "original_name=avatar-shared-tag.png")
 expect "同一份内容再传一次当头像" '"url"' "$out"
-SHARED_DIRECT=$(printf '%s' "$out" | jq_get "['url']")
+SHARED_DIRECT=$(printf '%s' "$out" | jq_get "url")
 out=$(req PATCH /me "{\"avatar\":\"$SHARED_DIRECT\"}")
 expect "设为头像" '"avatar":"/images/' "$out"
 files_before_shared=$(find "$DIR/blobs" -type f 2>/dev/null | wc -l)
@@ -1138,10 +1166,10 @@ expect "按动作筛得动" '更换邮箱' "$out"
 say "下载：给的是真图片文件，匿名也能下"
 python "$ROOT/scripts/make-test-png.py" "$DIR/dl.png" 96
 out=$(req POST /albums '{"name":"dl-album","visibility":"public"}')
-DL_ALBUM=$(printf '%s' "$out" | jq_get "['id']")
+DL_ALBUM=$(printf '%s' "$out" | jq_get "id")
 out=$(curl -s -b "$JAR" -c "$JAR" -X POST "$BASE/upload" -H "X-CSRF-Token: $(csrf)" \
   -F "file=@$DIR/dl.png" -F "album_id=$DL_ALBUM" -F "visibility=public" -F "original_name=下载测试.png")
-DL_URL=$(printf '%s' "$out" | jq_get "['url']")
+DL_URL=$(printf '%s' "$out" | jq_get "url")
 [ -n "$DL_URL" ] && ok "下载测试图已上传" || bad "图该传得上去" "$out"
 
 # 响应头：附件名要是 .png 这种真扩展名，不再是 .img
@@ -1172,8 +1200,8 @@ out=$(curl -s -b "$JAR" -o /dev/null -w '%{http_code}' "$DL_URL?download=1&asuse
 
 say "单张图片最大大小：可以按用户单独设"
 # 用户详情按自增 id 取，限流覆盖按 uid 写：两个接口的路径口径本来就不一样
-ID_1000=$(req GET "/admin/users?query=1000" | jq_get "[0]['id']")
-UID_1000=$(req GET "/admin/users?query=1000" | jq_get "[0]['uid']")
+ID_1000=$(req GET "/admin/users?query=1000" | jq_get "0.id")
+UID_1000=$(req GET "/admin/users?query=1000" | jq_get "0.uid")
 POLICY=$(req GET "/admin/users/$ID_1000")
 expect "详情里带登录方式字段" '"identities"' "$POLICY"
 out=$(req PUT "/admin/ratelimit/users/$UID_1000" '{"max_file_size":1048576}')

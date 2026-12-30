@@ -90,33 +90,36 @@ impl IntoResponse for AppResponse {
 /// 把领域错误翻成响应。错误码与 HTTP 状态码的对应关系只在这里。
 pub fn error_response(err: AppError) -> Response {
     let status = StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut extra = serde_json::Map::new();
-    if let Some(value) = err.extra() {
-        if let Some(object) = value.as_object() {
-            for (key, value) in object {
-                extra.insert(key.clone(), value.clone());
-            }
-        }
+    let mut extra = match err.extra() {
+        Some(serde_json::Value::Object(fields)) => fields,
+        _ => serde_json::Map::new(),
+    };
+    // detail 已有独立的序列化字段，避免再由 flatten 重复输出。
+    let detail = extra.remove("detail").and_then(|v| v.as_str().map(str::to_owned));
+    let mut message = err.client_message();
+    if err.is_server_fault() {
+        // 标识符只用于关联日志，无授权作用，不含账号和请求内容。
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let reference = format!("{:x}-{sequence:x}", Utc::now().timestamp_millis());
+        tracing::error!(
+            code = err.code(),
+            status = status.as_u16(),
+            category = err.fault_category(),
+            reference,
+            "请求处理失败"
+        );
+        message.push_str(&format!(" 参考编号 {reference}"));
+        extra.insert("reference".into(), serde_json::Value::String(reference));
+    } else {
+        tracing::debug!(code = err.code(), status = status.as_u16(), "请求被拒绝");
     }
-
     let body = ErrorBody {
         code: err.code().to_string(),
-        message: err.message(),
-        detail: err.extra().and_then(|value| {
-            value
-                .get("detail")
-                .and_then(|item| item.as_str())
-                .map(str::to_string)
-        }),
+        message,
+        detail,
         extra,
     };
-
-    // 服务端自己的问题要留日志；客户端错误（4xx）不值得刷屏
-    if err.is_server_fault() {
-        tracing::error!(code = err.code(), error = %err, "请求处理失败");
-    } else {
-        tracing::debug!(code = err.code(), message = %err.message(), "请求被拒绝");
-    }
 
     let mut response = envelope_response(status, None::<()>, Some(body), None, None);
     if let Some(seconds) = err.retry_after() {
@@ -307,13 +310,8 @@ pub async fn authenticate(
 ) -> pixora_core::Result<Authenticated> {
     // 优先看 Bearer：API 客户端不发送会话 Cookie，这个顺序对两边都自然
     if let Some(token) = api_token(headers) {
-        let (user, record) = state.authenticate_token(&token).await?;
-        return Ok(Authenticated {
-            user,
-            session_id: None,
-            via_token: true,
-            scopes: record.scopes,
-        });
+        state.authenticate_token(&token).await?;
+        return Err(AppError::forbidden("网页操作需要登录会话，图库令牌请使用图库接口"));
     }
 
     if let Some(token) = session_cookie(headers) {
@@ -575,6 +573,36 @@ mod tests {
             );
         }
         headers
+    }
+
+    #[tokio::test]
+    async fn internal_failure_is_redacted_and_traceable() {
+        let mut previous = String::new();
+        for _ in 0..2 {
+            let response = error_response(AppError::internal("private.example/failure-marker"));
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("failure-marker"));
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let error = &json["error"];
+            let reference = error["reference"].as_str().unwrap();
+            assert!(!reference.is_empty());
+            assert_ne!(reference, previous);
+            assert_eq!(error["code"], "INTERNAL");
+            assert!(error["message"].as_str().unwrap().contains(reference));
+            previous = reference.into();
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_request_has_one_detail_and_no_incident_number() {
+        let response = error_response(AppError::QuotaExceeded { detail: "请先释放空间".into() });
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes).matches("\"detail\"").count(), 1);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"]["detail"], "请先释放空间");
+        assert!(json["error"].get("reference").is_none());
     }
 
     #[test]

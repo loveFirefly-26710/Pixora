@@ -94,6 +94,18 @@ impl StorageDriver for WebDavDriver {
         self.instance.clone()
     }
 
+    async fn prepare_collection(&self, name: &str) -> Result<()> {
+        let method = reqwest::Method::from_bytes(b"MKCOL").expect("valid DAV method");
+        let url = self.url_for(name);
+        let response = self.request(method, &url).send().await
+            .map_err(|err| StorageError::remote(DRIVER, 0, err.to_string()))?;
+        let status = response.status();
+        if status.is_success() || status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+            return Ok(());
+        }
+        Err(StorageError::remote(DRIVER, status.as_u16(), "创建备份目录失败"))
+    }
+
     async fn put(
         &self,
         key: &str,

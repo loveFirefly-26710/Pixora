@@ -1,5 +1,5 @@
 /**
- * 服务调整 · 服务条款（用户端）
+ * 服务条款（用户端）
  *
  * 首次登录的强制通告由 main.ts 负责弹出；本页是「之后随时翻阅」的入口：
  * 当前版本、本次更新摘要、正文、历史版本与自己的同意记录。
@@ -30,8 +30,8 @@ export async function render(ctx: PageContext): Promise<void> {
   ctx.outlet.append(pad);
   pad.append(
     pageHead(
-      "服务调整 · 服务条款",
-      "条款存在数据库里，管理员改完即时生效。这里可以随时翻阅当前版本、历史版本与自己的同意记录。",
+      "服务条款",
+      "查看当前条款、版本更新摘要和你的同意记录。",
     ),
   );
 
@@ -125,7 +125,7 @@ function renderPayload(payload: TermsPayload, reload: () => void): Node[] {
   nodes.push(historyCard(payload, current));
   nodes.push(
     h("div.note", {
-      text: "旧版本不删除，只归档。管理员发布新版本并勾选「要求重新同意」后，下次登录会再弹一次通告。",
+      text: "历史版本仅显示仍保留的记录。如需重新同意，登录后会提示你阅读新版。",
     }),
   );
   return nodes;
@@ -158,13 +158,13 @@ function currentCard(payload: TermsPayload, current: TermsVersion, reload: () =>
       },
       text: consent
         ? `你的同意记录：${formatDateTime(consent.agreed_at)} · IP ${consent.ip ?? "未记录"}（${consent.version}）`
-        : "你还没有同意记录。管理员更新条款并要求重新同意时，下次登录会强制弹出通告。",
+        : "你还没有同意当前版本。",
     }),
     !agreed
       ? h(
           "div",
           { style: { marginTop: "12px" } },
-          qtip("warn", "需要重新同意", "当前生效版本你还没有同意，同意后才能继续使用上传等功能。"),
+          payload.required ? qtip("warn", "需要确认", "请先阅读当前条款，再决定是否同意。") : null,
           h(
             "div",
             { style: { marginTop: "10px" } },

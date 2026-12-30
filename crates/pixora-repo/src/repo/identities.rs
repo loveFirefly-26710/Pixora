@@ -4,10 +4,10 @@
 //! 「额外挂了哪些门进来」，`(provider, subject)` 唯一——一个第三方身份只能挂在
 //! 一个账号上，否则「用 GitHub 登录」这件事就有歧义了。
 
-use chrono::{DateTime, Utc};
 use crate::db::{AnyRow, Db};
 use crate::model::{get_i64, get_opt_str, get_str, get_ts, now_ts};
 use crate::{Args, RepoError, Result};
+use chrono::{DateTime, Utc};
 
 /// 支持的提供方。与前端按钮、系统设置里的键一一对应。
 pub mod provider {
@@ -51,7 +51,8 @@ pub struct UserIdentity {
 }
 
 impl UserIdentity {
-    const COLUMNS: &'static str = "id, user_id, provider, subject, display, meta, created_at, updated_at";
+    const COLUMNS: &'static str =
+        "id, user_id, provider, subject, display, meta, created_at, updated_at";
 
     fn from_row(row: &AnyRow) -> Result<Self> {
         Ok(Self {
@@ -106,7 +107,11 @@ impl Db {
     }
 
     /// 某个第三方身份挂在哪个账号上。
-    pub async fn find_identity(&self, provider: &str, subject: &str) -> Result<Option<UserIdentity>> {
+    pub async fn find_identity(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> Result<Option<UserIdentity>> {
         let row = self
             .fetch_optional(
                 "SELECT * FROM user_identities WHERE provider = ? AND subject = ?",
@@ -147,12 +152,11 @@ impl Db {
 
     /// 解绑。返回删掉的行数（0 表示本来就没绑）。
     pub async fn delete_identity(&self, user_id: i64, provider: &str) -> Result<u64> {
-        Ok(self
-            .execute(
-                "DELETE FROM user_identities WHERE user_id = ? AND provider = ?",
-                Args::new().int(user_id).text(provider),
-            )
-            .await?)
+        self.execute(
+            "DELETE FROM user_identities WHERE user_id = ? AND provider = ?",
+            Args::new().int(user_id).text(provider),
+        )
+        .await
     }
 
     /// 改展示名（昵称、掩码手机号会随对方平台变化）。
@@ -167,7 +171,7 @@ impl Db {
             Args::new()
                 .opt_text(display.map(str::to_string))
                 .opt_text(meta.map(str::to_string))
-                .text(&now_ts())
+                .text(now_ts())
                 .int(id),
         )
         .await?;
@@ -188,7 +192,8 @@ impl Db {
         &self,
         user_ids: &[i64],
     ) -> Result<std::collections::HashMap<i64, Vec<UserIdentity>>> {
-        let mut out: std::collections::HashMap<i64, Vec<UserIdentity>> = std::collections::HashMap::new();
+        let mut out: std::collections::HashMap<i64, Vec<UserIdentity>> =
+            std::collections::HashMap::new();
         if user_ids.is_empty() {
             return Ok(out);
         }

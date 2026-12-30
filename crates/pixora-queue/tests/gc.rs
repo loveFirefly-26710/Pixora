@@ -41,7 +41,6 @@ async fn test_state(dir: &tempfile::TempDir) -> Arc<AppState> {
         accel_prefix: None,
         secure_cookies: false,
         samesite: pixora_core::config::SameSite::Lax,
-        dev_return_codes: false,
         log_level: "warn".to_string(),
     };
     AppState::bootstrap(config).await.expect("装配测试实例")

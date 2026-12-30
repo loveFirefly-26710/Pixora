@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 
 use crate::args::Args;
 use crate::error::Result;
+use crate::model::ts;
 use crate::repo::Repo;
 
 impl Repo {
@@ -31,7 +32,10 @@ impl Repo {
                 Args::new()
                     .int(user_id)
                     .text(version)
-                    .text(at.to_rfc3339()),
+                    // 时间列是定长 32 字符的 RFC3339（微秒 + Z）。to_rfc3339()
+                    // 会带上纳秒，35 个字符直接超长，PostgreSQL 报
+                    // "value too long for type character varying(32)"
+                    .text(ts(at)),
             )
             .await?;
         Ok(())

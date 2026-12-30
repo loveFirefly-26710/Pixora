@@ -4,10 +4,19 @@
 //! 「这一次请求里邮件到底出去没有」这一个结论——管理员点「发重置邮件」
 //! 之后要看到的正是它，而不是一句无条件的「已发送」。
 
+/// 参数含本次失败。最多共尝试六次，首次投递和后台队列使用相同退避规则。
+pub fn retry_delay_minutes(attempt: i32, permanent: bool) -> Option<i64> {
+    const DELAYS: [i64; 5] = [2, 4, 8, 16, 32];
+    if permanent || attempt < 1 {
+        return None;
+    }
+    DELAYS.get((attempt - 1) as usize).copied()
+}
+
 /// 一次投递的结果。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MailDelivery {
-    /// 这次请求里投成功了。false 时邮件仍在发件箱里排队，不是丢了
+    /// 本次投递是否成功。失败时的重试状态见 detail。
     pub delivered: bool,
     /// 没投成功的原因，给管理员看的人话
     pub detail: Option<String>,

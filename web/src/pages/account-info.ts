@@ -1,7 +1,7 @@
 /**
  * 账号信息
  *
- * 只读页：邮箱 / UID / 角色 / 状态 / 用量 / 限流参数。
+ * 编辑昵称、头像，查看账号状态、用量与限制。
  *
  * 每次进入都重新拉一次 `/me`，而不是复用启动时缓存的那一份——
  * 管理员刚调完配额或处置状态，用户刷新页面就要看到新值；
@@ -9,7 +9,7 @@
  */
 
 import { ApiError, request } from "../core/api";
-import { h, mount, nodes } from "../core/dom";
+import { h, mount, nodes, copyText } from "../core/dom";
 import {
   formatBytes,
   formatDate,
@@ -17,10 +17,12 @@ import {
   formatNumber,
   percent,
 } from "../core/format";
-import { confirmDialog } from "../core/modal";
+import { openModal,confirmDialog } from "../core/modal";
 import type { PageContext } from "../core/router";
-import { loadMe, updateUser } from "../core/state";
-import { avatarUrl, navGroups, navHref, refreshNav } from "../ui/shell";
+import { nicknameControl } from "../ui/nickname";
+import { BUILTIN_AVATAR } from "../ui/brand";
+import { isAdmin, loadMe, updateUser } from "../core/state";
+import { avatarUrl, refreshNav } from "../ui/shell";
 import { openAvatarCrop } from "../ui/avatar-crop";
 import { toastError, toastOk } from "../core/toast";
 import type { UserLimits, UserProfile } from "../core/types";
@@ -37,10 +39,10 @@ import {
 } from "../ui/widgets";
 
 export async function render(ctx: PageContext): Promise<void> {
-  const pad = h("div.pad");
+  const pad = h("div.pad.profile-page");
   ctx.outlet.append(pad);
   pad.append(
-    pageHead("账号信息", "邮箱、UID、角色、状态与用量。频率限制由管理员配置，这里只读展示。"),
+    pageHead("基本资料", "管理昵称和头像，查看账号信息、存储用量与上传限制。"),
   );
 
   const body = h("div");
@@ -52,24 +54,22 @@ export async function render(ctx: PageContext): Promise<void> {
       const payload = await request<{ user: UserProfile }>("/me");
       // 顺手同步全局状态：外壳上的头像与「管理后台」入口都读这份数据
       updateUser(payload.user);
-      // `mobileNavCard()` 在宽屏返回 null：用 nodes() 收口，别把 null 交给
       // 原生 replaceChildren（它会把 null 当成字符串插进去）
       body.replaceChildren(
         ...nodes(
           h(
             "div.row",
             { style: { marginBottom: "14px" } },
-            avatarCard(payload.user, () => void load()),
             identityCard(payload.user),
+            avatarCard(payload.user, () => void load()),
           ),
           h(
             "div.row",
             { style: { marginBottom: "14px" } },
             usageCard(payload.user),
-            limitsCard(payload.user.limits),
+            limitsCard(payload.user.limits,payload.user.role==="admin"),
           ),
-          // 窄屏没有侧边栏，后台与学生那些页面得从这里进
-          mobileNavCard(),
+
         ),
       );
     } catch (err) {
@@ -90,27 +90,23 @@ export async function render(ctx: PageContext): Promise<void> {
  */
 function avatarCard(user: UserProfile, reload: () => void): HTMLElement {
   const preview = h("div.avatar-preview");
+  const qq=/^[1-9]\d{4,11}@qq\.com$/i.test(user.email);
+  const fallback=qq?"QQ 头像":"站点默认头像";
   // 地址挂了（失效、对方不允许外链、路径过期）时说清是哪一种情况：
   // 「头像没变」和「地址坏了」在界面上长得一样，不点明用户只能反复试
   const brokenNotice = h("div.tip", { style: { display: "none", color: "var(--danger)" } });
-  const paint = (url: string): void => {
-    if (url) {
-      const img = h("img", { src: url, alt: "当前头像" });
-      img.addEventListener("error", () => {
-        // 换成默认头像，并把原因写在地址输入框下面
-        img.replaceWith(h("img", { src: avatarUrl(null), alt: "默认头像" }));
-        brokenNotice.textContent =
-          "这个头像地址加载不出图片（可能已失效，或对方不允许外链），当前显示的是默认头像。换一个地址或上传一张图片即可。";
-        brokenNotice.style.display = "";
-      });
-      mount(preview, img);
-    } else {
-      mount(preview, h("img", { src: avatarUrl(null), alt: "默认头像" }));
-    }
+  const paint = (url: string):void => {
+    const img=h("img",{src:url,alt:"当前头像",referrerPolicy:"no-referrer"});
+    img.onerror=()=>{
+      img.onerror=null;
+      const backup=avatarUrl(null);
+      if(backup!==url)img.onerror=()=>{img.onerror=null;img.src=BUILTIN_AVATAR};
+      img.src=backup===url?BUILTIN_AVATAR:backup;
+      brokenNotice.textContent="头像暂时无法加载，已使用默认头像。";
+      brokenNotice.style.display="block";
+    };
+    mount(preview,img);
   };
-  // 没设过自己的头像时显示的是「站点默认 / 内置默认」那张，
-  // 下方的说明会讲清楚这一张是从哪来的
-  // 与外层的头像同一套回落：自己的 → 站点默认 → 内置翼标
   paint(avatarUrl(user));
 
   const urlInput = textInput({
@@ -142,11 +138,12 @@ function avatarCard(user: UserProfile, reload: () => void): HTMLElement {
   });
 
   const remove = h("button.btn.sm.dgr", { type: "button", text: "移除头像" });
+  remove.hidden=!user.avatar;
   remove.addEventListener("click", async () => {
     const ok = await confirmDialog({
       title: "移除头像",
       message:
-        "移除后回到站点默认头像（站点未配置时是内置翼标）。当初上传的那张头像图会一并清理（同一份内容在别处还有引用时只解这条引用）。",
+        "移除后将恢复"+fallback+"。系统会清理原先上传的专用头像图片。",
       confirmText: "移除",
       danger: true,
     });
@@ -164,8 +161,9 @@ function avatarCard(user: UserProfile, reload: () => void): HTMLElement {
       h(
         "div",
         { style: { flex: "1 1 220px", minWidth: "200px" } },
-        h("div", { text: "推荐使用 URL 地址；不设置时采用站点默认头像，站点未配置时使用内置翼标。" }),
-        h("div.tip", { style: { marginTop: "6px" }, text: "上传的图会存进「默认相册」，并标记 avatar 标签。" }),
+        h("div", { text:user.avatar?"已使用个人头像":qq?"优先读取 QQ 头像，加载失败时使用站点默认头像。":"正在使用站点默认头像" }),
+        isAdmin()?h("a.profile-shortcut",{href:"#/admin/avatars",text:"管理默认头像合集 →"}):null,
+        h("div.tip", { style: { marginTop: "6px" }, text: "上传后可裁剪，图片保存在「默认相册」。" }),
       ),
       h("div", { style: { flex: "0 0 auto", display: "flex", gap: "8px", flexWrap: "wrap" } }, uploadBtn, remove),
       fileInput,
@@ -177,33 +175,6 @@ function avatarCard(user: UserProfile, reload: () => void): HTMLElement {
       h("div", { style: { flex: "0 0 auto", paddingBottom: "13px" } }, saveUrl),
     ),
   );
-}
-
-/**
- * 窄屏用的入口目录。
- *
- * 侧边栏在 1024px 以下隐藏，而底部标签栏只有广场 / 相册 / 上传 / 我的四个——
- * 没有这张表的话，安全、API Token、回收站与整个管理后台在手机上根本进不去。
- * 宽屏不摆：那里侧边栏一直在旁边。
- */
-function mobileNavCard(): HTMLElement | null {
-  if (!window.matchMedia("(max-width: 1023px)").matches) return null;
-  const groups = navGroups().filter(([, items]) => items.length > 0);
-  const list = h("div.navlist");
-  for (const [title, items] of groups) {
-    list.append(h("div.grp", { text: title }));
-    for (const item of items) {
-      list.append(
-        h(
-          "a.navitem",
-          { href: navHref(item.path) },
-          h("span.ic", { text: item.icon }),
-          h("span", { text: item.label }),
-        ),
-      );
-    }
-  }
-  return card("全部入口", list);
 }
 
 /** 保存头像地址。空串表示移除。 */
@@ -277,29 +248,46 @@ async function uploadAvatar(file: File, button: HTMLButtonElement, reload: () =>
 
 /** 身份卡：邮箱 / UID / 角色 / 状态 / 注册与最近登录时间。 */
 function identityCard(user: UserProfile): HTMLElement {
+  let saved=user.nickname||"";
+  const nick=nicknameControl(saved);
+  const save=h("button.btn.pri.sm",{text:"保存昵称",type:"submit"});
+  const reset=h("button.btn.sm",{text:"撤销",type:"button"});
+  const form=h("form.nick-editor",null,nick.node,h("div.nick-actions",null,reset,save));
+  function sync(){
+    const changed=nick.input.value!==saved;
+    reset.hidden=!changed;
+    save.disabled=!changed||!nick.validate(changed)||nick.input.value.trim()===saved;
+  }
+  reset.onclick=()=>{nick.input.value=saved;nick.validate(false);sync();nick.input.focus()};
+  nick.input.addEventListener("input",event=>{if(!(event as InputEvent).isComposing)sync()});
+  nick.input.addEventListener("keydown",e=>{if(e.key==="Escape"&&!e.isComposing)reset.click()});
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    if(save.disabled||!nick.validate())return;
+    save.disabled=reset.disabled=nick.input.disabled=true;
+    save.textContent="保存中…";
+    try{
+      const result=await request<{nickname:string}>("/me",{method:"PATCH",json:{nickname:nick.input.value.trim()}});
+      saved=nick.input.value=result.nickname;
+      nick.validate(false);
+      updateUser({nickname:saved});
+      refreshNav();
+      toastOk("昵称已更新");
+    }catch(e){toastError(e)}
+    finally{save.textContent="保存昵称";reset.disabled=nick.input.disabled=false;sync()}
+  };
+  sync();
   return card(
     "账号信息",
-    h(
-      "div",
-      { style: { fontSize: "13px", lineHeight: "2" } },
-      h(
-        "div",
-        null,
-        "邮箱 ",
-        h("b", { text: user.email }),
-        " ",
-        // 验证状态决定「通知邮件收不收得到」，单独给个徽章
-        badge(user.email_verified ? "已验证" : "未验证", user.email_verified ? "ok" : "warn"),
-      ),
-      h("div", null, "UID ", h("span.mono", { text: user.uid })),
-      h("div", null, "角色 ", roleBadge(user.role)),
-      h("div", null, "状态 ", statusBadge(user.status)),
-      h("div", { text: `注册于 ${formatDate(user.created_at)}` }),
-      h("div", {
-        text: `最后登录 ${formatDateTime(user.last_login_at)}${
-          user.last_login_ip ? ` · ${user.last_login_ip}` : ""
-        }`,
-      }),
+    form,
+    h("dl.profile-details",null,
+      h("dt",{text:"注册邮箱"}),h("dd",null,user.email," ",badge(user.email_verified?"已验证":"未验证",user.email_verified?"ok":"warn")),
+      h("dt",{text:"用户 UID"}),h("dd",null,h("span.mono",{text:user.uid}),h("button.copy-uid",{type:"button",text:"复制","aria-label":"复制 UID",on:{click:async()=>{
+        if(await copyText(user.uid))toastOk("UID 已复制");else toastError("复制失败，请手动选择 UID")
+      }}})),
+      h("dt",{text:"账号状态"}),h("dd",null,roleBadge(user.role)," ",statusBadge(user.status)),
+      h("dt",{text:"注册日期"}),h("dd",{text:formatDate(user.created_at)}),
+      h("dt",{text:"上次登录"}),h("dd",{text:formatDateTime(user.last_login_at)+(user.last_login_ip?" · "+user.last_login_ip:"")}),
     ),
     // 被处置过的账号会带原因，登录后第一时间就该知道为什么被限制
     user.status !== "active" && user.status_reason
@@ -313,7 +301,7 @@ function identityCard(user: UserProfile): HTMLElement {
           ),
         )
       : null,
-    h("div.tip", { text: "邮箱和密码由管理员在后台也能改，改完会给你发通知邮件。" }),
+    user.role==="user"?h("button.btn.dgr.sm",{text:"注销账号",on:{click:()=>closeAccount(user)}}):null,
   );
 }
 
@@ -321,9 +309,12 @@ function identityCard(user: UserProfile): HTMLElement {
 function usageCard(user: UserProfile): HTMLElement {
   const ratio = user.quota_bytes > 0 ? user.used_bytes / user.quota_bytes : 0;
   // 占用到 70% 就该提醒，到 90% 基本马上传不动了
-  const tone = ratio >= 0.9 ? "剩余空间已不足 10%" : ratio >= 0.7 ? "已用超过 70%" : "";
+  const remaining=formatBytes(Math.max(0,user.quota_bytes-user.used_bytes));
+  const tone=ratio>=1?"已达到配额上限，请清理空间或联系管理员。":
+    ratio>=0.9?"剩余空间紧张，请及时清理。":"";
+  const used=ratio>0&&ratio<0.01?"不足 1%":percent(user.used_bytes,user.quota_bytes)+"%";
   return card(
-    "存储用量",
+    "个人存储",
     h(
       "div",
       { style: { fontSize: "13px", marginBottom: "8px" } },
@@ -333,11 +324,11 @@ function usageCard(user: UserProfile): HTMLElement {
       h("b", { text: formatBytes(user.quota_bytes) }),
     ),
     progressBar(user.used_bytes, user.quota_bytes),
-    h("div.tip", {
-      text: `已用 ${percent(user.used_bytes, user.quota_bytes)}%${
-        tone ? ` · ${tone}` : ""
-      }。配额由管理员分配，接近上限时会提前提示。`,
-    }),
+    ...(user.group ? [h("div.tip", {text: "用户组 · " + user.group.name + "　" +
+      [user.group.allow_upload ? "可上传" : "上传已关闭", user.group.allow_share ? "可新建分享" : "新建分享已关闭",
+       user.group.allow_token ? "可使用 API 令牌" : "API 令牌已关闭"].join(" / ")})] : []),
+    h("div.tip",{text:"已用比例 "+used+" · 剩余 "+remaining+"。团队图库单独计算容量。"}),
+    tone?h("p",null,tone," ",h("a.profile-shortcut",{href:"#/recycle",text:"查看回收站 →"})):null,
     h("div", {
       style: {
         marginTop: "12px",
@@ -353,41 +344,29 @@ function usageCard(user: UserProfile): HTMLElement {
   );
 }
 
-/** 限流参数卡：全部只读，改不了就不做成可输入的样子。 */
-function limitsCard(limits: UserLimits): HTMLElement {
-  const unlimited = limits.unlimited;
-  const count = (value: number): string => (unlimited ? "不限" : formatNumber(value));
-  const size = (value: number): string => (unlimited ? "不限" : formatBytes(value));
-  return card(
-    "频率限制（只读）",
-    h(
-      "div.row",
-      null,
-      readonlyField("API 次 / 分钟", count(limits.api_per_minute)),
-      readonlyField("上传 张 / 分钟", count(limits.upload_per_minute)),
-      readonlyField("上传 张 / 天", count(limits.upload_per_day)),
-      readonlyField("单日流量", size(limits.upload_bytes_per_day)),
-    ),
-    h(
-      "div.row",
-      { style: { marginTop: "12px" } },
-      readonlyField("单文件上限", size(limits.max_file_size)),
-      readonlyField("单批张数", count(limits.max_batch_size)),
-    ),
-    unlimited
-      ? h(
-          "div",
-          { style: { marginTop: "12px" } },
-          qtip("info", null, "当前账号被标记为「不限」，上面这些限额对你不生效。"),
-        )
-      : null,
-    h("div.tip", { text: "由管理员在后台配置，用户自己改不了。需要调整请联系管理员。" }),
+/** File constraints remain in force even for accounts exempt from rate limits. */
+function limitsCard(limits:UserLimits,admin:boolean):HTMLElement {
+  const rate=(v:number|undefined,suffix:string)=>v===undefined?"未提供":v>0?formatNumber(v)+suffix:"不限";
+  const bytes=(v:number)=>v>0?formatBytes(v):"不限";
+  const line=(label:string,value:string)=>h("div",null,h("dt",{text:label}),h("dd",{text:value}));
+  return card("上传与接口限制",
+    h("dl.profile-limits",null,
+      line("单文件大小",bytes(limits.max_file_size)),
+      line("单批上传",rate(limits.max_batch_size," 张")),
+      line("上传并发",rate(limits.max_concurrent_uploads," 个")),
+      line("队列容量",rate(limits.queue_depth," 张"))),
+    h("p.tip",{text:"支持格式 · "+limits.formats.map(v=>v.toUpperCase()).join("、")}),
+    limits.unlimited||admin
+      ?h("div.tip",{text:"当前账号免个人频率限制，上传文件仍需符合上述要求。"})
+      :h("dl.profile-limits",null,
+        line("每分钟上传",rate(limits.upload_per_minute," 张")),
+        line("每小时上传",rate(limits.upload_per_hour," 张")),
+        line("每日上传",rate(limits.upload_per_day," 张")),
+        line("每日上传流量",bytes(limits.upload_bytes_per_day)),
+        line("API 读取",rate(limits.api_read_per_minute," 次/分钟")),
+        line("API 写入",rate(limits.api_per_minute," 次/分钟"))),
+    admin?h("a.profile-shortcut",{href:"#/admin/storage-policy",text:"管理上传限制 →"}):null,
   );
-}
-
-function readonlyField(label: string, value: string): HTMLElement {
-  const input = textInput({ value, readonly: true });
-  return h("div.fld", { style: { margin: "0" } }, h("label.f", { text: label }), input);
 }
 
 /** 加载态：两块高度接近真实卡片的骨架，避免数据到达前是一片空白。 */
@@ -421,4 +400,21 @@ function errorBlock(err: unknown, retry: () => void): HTMLElement {
       h("button.btn", { type: "button", text: "重试", on: { click: retry } }),
     ),
   );
+}
+
+function closeAccount(user:UserProfile){
+  const email=h("input.f",{type:"email",autocomplete:"off"}),password=h("input.f",{type:"password",autocomplete:"current-password"});
+  const code=h("input.f",{autocomplete:"one-time-code"});
+  const submit=h("button.btn.dgr",{text:"确认注销并删除数据",disabled:true});
+  const warning=h("p",{text:"注销后个人图片、相册和令牌会永久删除，名下团队全部解散并通知成员。此操作不可撤销。"});
+  const body=[warning,field("手动输入注册邮箱",email),field("当前密码",password)];
+  if(user.totp_enabled)body.push(field("验证器动态码",code));
+  const modal=openModal({title:"永久注销账号",body,footer:[submit]});
+  const check=()=>submit.disabled=email.value.trim().toLowerCase()!==user.email.toLowerCase()||!password.value||(user.totp_enabled&&!code.value);
+  email.oninput=password.oninput=code.oninput=check;
+  submit.onclick=async()=>{
+    submit.disabled=true;
+    try{await request("/account/close",{json:{email:email.value,password:password.value,code:code.value}});modal.close();location.replace(location.pathname+"#/login");location.reload()}
+    catch(e){toastError(e);check()}
+  };
 }

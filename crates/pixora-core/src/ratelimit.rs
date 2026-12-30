@@ -166,7 +166,7 @@ impl RateLimits {
     ///
     /// 先查用户自己的额度，再查全站聚合额度。管理员豁免；用户级「不限」只
     /// 跳过自己的那张表，不跳过全站总闸。
-    pub async fn check_upload<'a>(
+    pub async fn check_upload(
         &self,
         user: &User,
         policy: &RateLimitPolicy,

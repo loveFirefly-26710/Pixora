@@ -91,34 +91,52 @@ impl ImageSort {
         }
     }
 
-    /// 排序表达式。`seed` 只有 `Shuffle` 用得上。
+    /// 排序子句固定，随机种子通过参数绑定，翻页可复用预编译语句。
     ///
     /// 打乱用的是「id 乘一个种子再取模」：它是个确定的伪随机排列，
     /// 同一个种子翻到第几页都是同一份顺序，换一次种子就等于重洗一次牌。
-    /// 种子是解析出来的整数（不是字符串拼接），直接写字面量没有注入面。
-    fn order_by(self, seed: u64) -> String {
+    fn order_by(self, public_only: bool) -> &'static str {
         match self {
-            Self::Shuffle => {
-                // 取一个接近 2^31 的质数做模，避免整除导致的规律性空档
-                let seed = seed.max(1);
-                format!("((i.id * {seed}) % 2147483647) ASC, i.id ASC")
-            }
-            Self::Newest => "i.upload_time DESC, i.id DESC".to_string(),
-            Self::Oldest => "i.upload_time ASC, i.id ASC".to_string(),
-            Self::Largest => "b.size DESC, i.id DESC".to_string(),
-            Self::Smallest => "b.size ASC, i.id ASC".to_string(),
-            Self::NameAsc => "COALESCE(i.title, i.original_name) ASC, i.id ASC".to_string(),
-            Self::NameDesc => "COALESCE(i.title, i.original_name) DESC, i.id DESC".to_string(),
+            // id 和种子先取模，乘积始终在 i64 范围内，大种子也不会溢出或丢精度。
+            Self::Shuffle => "(((i.id % 2147483647) * ?) % 2147483647) ASC, i.id ASC",
+            Self::NameAsc if public_only => "COALESCE(i.title, '') ASC, i.id ASC",
+            Self::NameDesc if public_only => "COALESCE(i.title, '') DESC, i.id DESC",
+            Self::Newest => "i.upload_time DESC, i.id DESC",
+            Self::Oldest => "i.upload_time ASC, i.id ASC",
+            Self::Largest => "b.size DESC, i.id DESC",
+            Self::Smallest => "b.size ASC, i.id ASC",
+            Self::NameAsc => "COALESCE(i.title, i.original_name) ASC, i.id ASC",
+            Self::NameDesc => "COALESCE(i.title, i.original_name) DESC, i.id DESC",
             // 文件类型：先按扩展名分组，组内新图在前
-            Self::TypeAsc => "LOWER(b.ext) ASC, i.upload_time DESC, i.id DESC".to_string(),
-            Self::Hottest => "i.views DESC, i.upload_time DESC, i.id DESC".to_string(),
+            Self::TypeAsc => "LOWER(b.ext) ASC, i.upload_time DESC, i.id DESC",
+            Self::Hottest => "i.views DESC, i.upload_time DESC, i.id DESC",
         }
     }
 }
 
 /// 列表与广场共用的过滤条件。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryFilter {
+    pub visibility: Option<String>,
+    pub mime: Option<String>,
+    pub orientation: Option<String>,
+    pub min_bytes: Option<i64>,
+    pub max_bytes: Option<i64>,
+    pub favorites: bool,
+}
+
+impl LibraryFilter {
+    fn needs_blob(&self) -> bool {
+        self.mime.is_some()
+            || self.orientation.is_some()
+            || self.min_bytes.is_some()
+            || self.max_bytes.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ImageFilter {
+    pub library: LibraryFilter,
     pub owner_id: Option<i64>,
     pub album_id: Option<i64>,
     /// 只要这些相册里的图片（广场的「只展示选中的公开相册」用它）
@@ -172,6 +190,81 @@ pub struct RandomFilter {
     pub weight_recent: bool,
     /// 0 = 每次随机；非 0 时用确定性洗牌，方便轮播保持稳定
     pub seed: u64,
+}
+
+const PUBLIC_ALBUM: &str = "EXISTS (SELECT 1 FROM albums pa WHERE pa.id = i.album_id \
+                             AND pa.visibility = 'public' AND pa.deleted_at IS NULL)";
+
+/// 浏览量与举报只需判断访问范围，无需连接文件表或读取标签。
+pub struct ImageAccess {
+    pub owner_id: i64,
+    pub public: bool,
+    pub views: i64,
+}
+
+/// 公开广场先按标签取图片编号，避免为每张候选图重新查一次标签。
+/// 个人图库通常已按所有者缩小范围，保留基于 image_id 的索引查询。
+/// predicate 只由下方的静态 SQL 和占位符构造，用户的标签值单独绑定。
+fn tag_match(predicate: &str, public_only: bool) -> String {
+    if public_only {
+        format!(
+            "i.id IN (SELECT it.image_id FROM image_tags it \
+                      WHERE it.tag_id IN (SELECT t.id FROM tags t WHERE t.name {predicate}))"
+        )
+    } else {
+        format!(
+            "EXISTS (SELECT 1 FROM image_tags it JOIN tags t ON t.id = it.tag_id \
+                     WHERE it.image_id = i.id AND t.name {predicate})"
+        )
+    }
+}
+
+fn filter_tags(
+    mut builder: WhereBuilder,
+    public_only: bool,
+    tag: Option<&str>,
+    all: &[String],
+    any: &[String],
+) -> WhereBuilder {
+    for name in tag.into_iter().chain(all.iter().map(String::as_str)) {
+        builder = builder.and(&tag_match("= ?", public_only), |args| args.text(name));
+    }
+    if !any.is_empty() {
+        let placeholders = vec!["?"; any.len()].join(", ");
+        builder = builder.and(
+            &tag_match(&format!("IN ({placeholders})"), public_only),
+            |mut args| {
+                for name in any {
+                    args = args.text(name);
+                }
+                args
+            },
+        );
+    }
+    builder
+}
+
+/// 公开搜索与返回字段保持一致，避免通过搜索结果推断原始文件名。
+fn search_images(builder: WhereBuilder, query: &str, public_only: bool) -> WhereBuilder {
+    let pattern = like_pattern(query);
+    let filename = if public_only {
+        ""
+    } else {
+        " OR i.original_name LIKE ? ESCAPE '\\'"
+    };
+    let tags = tag_match("LIKE ? ESCAPE '\\'", public_only);
+    builder.and(
+        &format!("(i.title LIKE ? ESCAPE '\\'{filename} OR {tags})"),
+        move |args| {
+            let args = args.text(pattern.clone());
+            let args = if public_only {
+                args
+            } else {
+                args.text(pattern.clone())
+            };
+            args.text(pattern)
+        },
+    )
 }
 
 impl ImageFilter {
@@ -257,36 +350,17 @@ impl Repo {
         row.as_ref().map(Image::from_row).transpose()
     }
 
-    /// 找一条还活着的图片行，用来给「下载」取原始文件名。
-    ///
-    /// 同一个实体可能被多人引用（内容去重）：优先给请求者自己那条，
-    /// 他传的名字才是他认得的那个；没有就随便给一条活着的。
+    /// 下载原名只从本人的有效引用中取，内容去重不能暴露其他账号的文件名。
     pub async fn find_live_image_for_download(
         &self,
         blob_id: i64,
-        prefer_owner: Option<i64>,
+        owner_id: i64,
     ) -> Result<Option<Image>> {
         let sql = format!(
-            "SELECT {} FROM images WHERE blob_id = ? AND deleted_at IS NULL ORDER BY id LIMIT 1",
+            "SELECT {} FROM images WHERE blob_id = ? AND owner_id = ? AND deleted_at IS NULL ORDER BY id LIMIT 1",
             Image::COLUMNS
         );
-        if let Some(owner_id) = prefer_owner {
-            let own = format!(
-                "SELECT {} FROM images WHERE blob_id = ? AND owner_id = ? AND deleted_at IS NULL ORDER BY id LIMIT 1",
-                Image::COLUMNS
-            );
-            if let Some(row) = self
-                .db
-                .fetch_optional(&own, Args::new().int(blob_id).int(owner_id))
-                .await?
-            {
-                return Ok(Some(Image::from_row(&row)?));
-            }
-        }
-        let row = self
-            .db
-            .fetch_optional(&sql, Args::new().int(blob_id))
-            .await?;
+        let row = self.db.fetch_optional(&sql, Args::new().int(blob_id).int(owner_id)).await?;
         row.as_ref().map(Image::from_row).transpose()
     }
 
@@ -421,12 +495,19 @@ impl Repo {
     }
 
     pub async fn find_image_view(&self, id: i64) -> Result<Option<ImageView>> {
+        self.find_active_image_view(id, None).await
+    }
+
+    /// Some 表示匿名入口，空列表仍限公开图；相册和软删除条件与读取同一条 SQL。
+    pub async fn find_active_image_view(
+        &self,
+        id: i64,
+        plaza: Option<&[i64]>,
+    ) -> Result<Option<ImageView>> {
+        let (where_sql, args) = self.active_image_where(id, plaza);
         let row = self
             .db
-            .fetch_optional(
-                &format!("{IMAGE_VIEW_SQL} WHERE i.id = ?"),
-                Args::new().int(id),
-            )
+            .fetch_optional(&format!("{IMAGE_VIEW_SQL}{where_sql}"), args)
             .await?;
         let Some(row) = row else {
             return Ok(None);
@@ -461,6 +542,56 @@ impl Repo {
         Ok(views)
     }
 
+    /// 同一事务内扣减访问名额并签发本次浏览凭证。
+    pub async fn claim_share_visit(
+        &self,
+        code: &str,
+        access_hash: &str,
+        now: i64,
+        ticket: Option<&str>,
+    ) -> Result<bool> {
+        let mut tx = self.db.pool().begin().await?;
+        let changed = sqlx::query(&self.db.sql(
+            "UPDATE photo_shares SET views=views+1 WHERE stopped=0 AND code=? AND access_hash=? AND expires_at>? AND (max_views=0 OR views<max_views)"
+        )).bind(code).bind(access_hash).bind(now).execute(&mut *tx).await?;
+        if changed.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        if let Some(hash) = ticket {
+            sqlx::query(&self.db.sql("DELETE FROM share_visits WHERE expires_at<=?"))
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                &self
+                    .db
+                    .sql("INSERT INTO share_visits(ticket,share_code,expires_at) VALUES(?,?,?)"),
+            )
+            .bind(hash)
+            .bind(code)
+            .bind(now + 1800)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// 只读取本页的收藏状态，避免向客户端发送整个收藏库。
+    pub async fn favorite_ids(&self, owner: i64, ids: &[i64]) -> Result<std::collections::HashSet<i64>> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let marks = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "SELECT image_id FROM favorite_images WHERE owner_id = ? AND image_id IN ({marks})"
+        );
+        let args = ids.iter().fold(Args::new().int(owner), |args, id| args.int(*id));
+        let rows = self.db.fetch_all(&sql, args).await?;
+        rows.iter().map(|row| get_i64(row, "image_id")).collect()
+    }
+
     /// 图片列表（相册页、搜索页都走这里）。
     pub async fn list_images(
         &self,
@@ -469,23 +600,46 @@ impl Repo {
     ) -> Result<Page<ImageView>> {
         let (where_sql, args) = self.image_where(filter);
         let total = self
-            .db
-            .count(
-                &format!(
-                    "SELECT COUNT(*) AS total FROM images i JOIN blobs b ON b.id = i.blob_id{where_sql}"
-                ),
-                args.clone(),
-            )
+            .count_matching_images(&filter.library, &where_sql, args.clone())
             .await?;
+        if total <= page.offset() {
+            return Ok(Page::new(Vec::new(), total, page));
+        }
 
-        let sql = format!(
-            "{IMAGE_VIEW_SQL}{where_sql} ORDER BY {} LIMIT ? OFFSET ?",
-            filter.sort.order_by(filter.resolved_seed())
-        );
-        let rows = self
-            .db
-            .fetch_all(&sql, args.int(page.per_page).int(page.offset()))
-            .await?;
+        let order = filter.sort.order_by(filter.public_only);
+        let seed = (filter.sort == ImageSort::Shuffle)
+            .then(|| (filter.resolved_seed() % 2_147_483_647).max(1) as i64);
+        let args = if let Some(seed) = seed {
+            args.int(seed)
+        } else {
+            args
+        };
+        let args = args.int(page.per_page).int(page.offset());
+        let (sql, args) = if filter.library.needs_blob()
+            || matches!(
+                filter.sort,
+                ImageSort::Largest | ImageSort::Smallest | ImageSort::TypeAsc
+            ) {
+            (
+                format!("{IMAGE_VIEW_SQL}{where_sql} ORDER BY {order} LIMIT ? OFFSET ?"),
+                args,
+            )
+        } else {
+            // 权限和筛选全在分页前执行。只把这一页的 id 与文件、账号和相册关联。
+            // JOIN 不保证顺序，外层按同一种子重新排列这几行，整个查询共享一次快照。
+            let sql = format!(
+                "{IMAGE_VIEW_SQL} JOIN (SELECT i.id FROM images i{where_sql} \
+                 ORDER BY {order} LIMIT ? OFFSET ?) page_ids ON page_ids.id = i.id \
+                 ORDER BY {order}"
+            );
+            let args = if let Some(seed) = seed {
+                args.int(seed)
+            } else {
+                args
+            };
+            (sql, args)
+        };
+        let rows = self.db.fetch_all(&sql, args).await?;
         let mut views: Vec<ImageView> = rows
             .iter()
             .map(ImageView::from_row)
@@ -518,13 +672,52 @@ impl Repo {
         .await
     }
 
+    fn active_image_where(&self, id: i64, plaza: Option<&[i64]>) -> (String, Args) {
+        self.image_where(&ImageFilter {
+            ids: Some(vec![id]),
+            public_only: plaza.is_some(),
+            album_ids: plaza.filter(|ids| !ids.is_empty()).map(<[i64]>::to_vec),
+            ..Default::default()
+        })
+    }
+
+    pub async fn image_access(
+        &self,
+        id: i64,
+        plaza: Option<&[i64]>,
+    ) -> Result<Option<ImageAccess>> {
+        let (where_sql, args) = self.active_image_where(id, plaza);
+        let sql = format!("SELECT i.owner_id, i.visibility, i.views FROM images i{where_sql}");
+        let Some(row) = self.db.fetch_optional(&sql, args).await? else {
+            return Ok(None);
+        };
+        Ok(Some(ImageAccess {
+            owner_id: get_i64(&row, "owner_id")?,
+            public: get_str(&row, "visibility")? == visibility::PUBLIC,
+            views: get_i64(&row, "views")?,
+        }))
+    }
+
     pub async fn count_images(&self, filter: &ImageFilter) -> Result<i64> {
         let (where_sql, args) = self.image_where(filter);
+        self.count_matching_images(&filter.library, &where_sql, args)
+            .await
+    }
+
+    async fn count_matching_images(
+        &self,
+        library: &LibraryFilter,
+        where_sql: &str,
+        args: Args,
+    ) -> Result<i64> {
+        let join = if library.needs_blob() {
+            " JOIN blobs b ON b.id = i.blob_id"
+        } else {
+            ""
+        };
         self.db
             .count(
-                &format!(
-                    "SELECT COUNT(*) AS total FROM images i JOIN blobs b ON b.id = i.blob_id{where_sql}"
-                ),
+                &format!("SELECT COUNT(*) AS total FROM images i{join}{where_sql}"),
                 args,
             )
             .await
@@ -568,7 +761,7 @@ impl Repo {
         let mut tx = self.db.pool().begin().await?;
         let stamp = now_ts();
 
-        sqlx::query(
+        let restored = sqlx::query(
             &self
                 .db
                 .sql("UPDATE images SET deleted_at = NULL, deleted_by_album = 0 WHERE id = ? AND deleted_at IS NOT NULL"),
@@ -576,6 +769,7 @@ impl Repo {
         .bind(image.id)
         .execute(&mut *tx)
         .await?;
+        if restored.rows_affected() == 0 { return Ok(()); }
 
         sqlx::query(
             &self
@@ -608,6 +802,7 @@ impl Repo {
             }
         }
 
+        super::hooks::emit(&self.db, &mut tx, "image.restored", image.id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1066,15 +1261,22 @@ impl Repo {
             .await?;
         }
 
-        sqlx::query(
-            &self
-                .db
-                .sql("UPDATE users SET used_bytes = used_bytes + ? WHERE id = ?"),
-        )
+        // Check current limits in the same transaction as the reference and counters.
+        let charged = sqlx::query(&self.db.sql(
+            "UPDATE users SET used_bytes = used_bytes + ? WHERE id = ? \
+             AND used_bytes + ? <= quota_bytes AND (group_id IS NULL OR EXISTS (\
+             SELECT 1 FROM user_groups g WHERE g.id = users.group_id AND g.allow_upload = 1 \
+             AND (g.quota_cap = 0 OR users.used_bytes + ? <= g.quota_cap)))",
+        ))
         .bind(blob_size)
         .bind(new.owner_id)
+        .bind(blob_size)
+        .bind(blob_size)
         .execute(&mut *tx)
         .await?;
+        if charged.rows_affected() == 0 {
+            return Err(RepoError::QuotaChanged);
+        }
 
         if let Some(album_id) = new.album_id {
             sqlx::query(&self.db.sql(
@@ -1100,6 +1302,7 @@ impl Repo {
                 .await?;
         }
 
+        super::hooks::emit(&self.db, &mut tx, "image.created", image_id).await?;
         tx.commit().await?;
         self.find_image(image_id)
             .await?
@@ -1115,23 +1318,37 @@ impl Repo {
         deletion: &ImageDeletion,
         at: DateTime<Utc>,
     ) -> Result<()> {
+        self.delete_if_scheduled(deletion, at, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn delete_if_scheduled(
+        &self,
+        deletion: &ImageDeletion,
+        at: DateTime<Utc>,
+        expected: Option<i64>,
+    ) -> Result<bool> {
         let mut tx = self.db.pool().begin().await?;
         let stamp = ts(at);
-
-        sqlx::query(
-            &self
-                .db
-                .sql(
-                    "UPDATE images SET deleted_at = ?, deleted_by_album = ? WHERE id = ? AND deleted_at IS NULL",
-                ),
-        )
-        .bind(&stamp)
-        // 列是 BIGINT（0/1）：直接绑 bool 在 PostgreSQL 上会报
-        // 「column deleted_by_album is of type bigint but expression is of type boolean」
-        .bind(i64::from(deletion.by_album))
-        .bind(deletion.image_id)
-        .execute(&mut *tx)
-        .await?;
+        let mut sql=String::from("UPDATE images SET deleted_at=?, deleted_by_album=?, recycle_at=NULL WHERE id=? AND owner_id=? AND deleted_at IS NULL");
+        let mut args = Args::new()
+            .text(&stamp)
+            .int(i64::from(deletion.by_album))
+            .int(deletion.image_id)
+            .int(deletion.owner_id);
+        if let Some(deadline) = expected {
+            sql.push_str(" AND recycle_at=? AND recycle_at<=?");
+            args = args.int(deadline).int(at.timestamp());
+        }
+        let changed = sqlx::query_with(&self.db.sql(&sql), args.take())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
 
         let dec_ref = self.db.sql_v(
             "UPDATE blobs SET ref_count = GREATEST(ref_count - 1, 0) WHERE id = ?",
@@ -1168,14 +1385,45 @@ impl Repo {
         // 标签链接留着：进回收站的图仍然带着自己的标签，
         // 「恢复」才能把内容完整地带回来（标签也是用户写的内容）。
         // 真正清掉它们的是彻底删除——`images` 行没了，`image_tags` 的外键级联跟着走。
+        super::hooks::emit(&self.db, &mut tx, "image.removed", deletion.image_id).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     /// 批量软删。返回实际删除的张数。
     ///
     /// 逐张在同一个事务里删：跨表计数必须成对变化，一次性 `UPDATE ... WHERE id IN (...)`
     /// 做不到「按每张图的大小回退用量」。
+    pub async fn schedule_images(&self, owner: i64, ids: &[i64], at: Option<i64>) -> Result<bool> {
+        let mut tx = self.db.pool().begin().await?;
+        let marks = vec!["?"; ids.len()].join(",");
+        let mut args = Args::new().opt_int(at).int(owner);
+        for &id in ids {
+            args = args.int(id);
+        }
+        let sql=format!("UPDATE images SET recycle_at=? WHERE owner_id=? AND deleted_at IS NULL AND id IN ({marks})");
+        sqlx::query_with(&self.db.sql(&sql), args.take())
+            .execute(&mut *tx)
+            .await?;
+        // MySQL may return zero changed rows for an idempotent update.
+        let mut args = Args::new().int(owner);
+        for &id in ids {
+            args = args.int(id);
+        }
+        let check = format!(
+            "SELECT id FROM images WHERE owner_id=? AND deleted_at IS NULL AND id IN ({marks})"
+        );
+        let rows = sqlx::query_with(&self.db.sql(&check), args.take())
+            .fetch_all(&mut *tx)
+            .await?;
+        if rows.len() != ids.len() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub async fn delete_images(
         &self,
         deletions: &[ImageDeletion],
@@ -1334,7 +1582,7 @@ impl Repo {
             args = args.opt_text(title.clone());
         }
         if let Some(visibility) = &patch.visibility {
-            sets.push("visibility = ?");
+            sets.push("visibility = CASE WHEN taken_down=1 THEN 'private' ELSE ? END");
             args = args.text(visibility);
         }
         if let Some(album_id) = &patch.album_id {
@@ -1435,7 +1683,7 @@ impl Repo {
             args = args.opt_text(title.clone());
         }
         if let Some(visibility) = &patch.visibility {
-            sets.push("visibility = ?".into());
+            sets.push("visibility = CASE WHEN taken_down=1 THEN 'private' ELSE ? END".into());
             args = args.text(visibility);
         }
         if let Some(album_id) = &patch.album_id {
@@ -1465,18 +1713,20 @@ impl Repo {
     ///
     /// PostgreSQL / SQLite 本可以用 `RETURNING`，但 MySQL 不支持同一写法；
     /// 这里统一先更新再读一次，两条语句都不重，读到的也是并发累加后的真实值。
-    pub async fn increment_views(&self, id: i64) -> Result<i64> {
-        self.db
-            .execute(
-                "UPDATE images SET views = views + 1 WHERE id = ?",
-                Args::new().int(id),
-            )
-            .await?;
-        let row = self
-            .db
-            .fetch_one("SELECT views FROM images WHERE id = ?", Args::new().int(id))
-            .await?;
-        get_i64(&row, "views")
+    pub async fn increment_views(&self, id: i64) -> Result<Option<i64>> {
+        // 权限检查之后仍可能发生撤回或删除，在写入时再次校验。
+        let changed = self.db.execute(
+            "UPDATE images SET views = views + 1 WHERE id = ? AND visibility = 'public' AND deleted_at IS NULL",
+            Args::new().int(id),
+        ).await?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let row = self.db.fetch_optional(
+            "SELECT views FROM images WHERE id = ? AND visibility = 'public' AND deleted_at IS NULL",
+            Args::new().int(id),
+        ).await?;
+        row.as_ref().map(|row| get_i64(row, "views")).transpose()
     }
 
     /// 随机取一张图。给随机图 API 用：博客头图、桌面壁纸这类场景。
@@ -1487,8 +1737,10 @@ impl Repo {
     pub async fn random_image(&self, filter: &ImageFilter) -> Result<Option<ImageView>> {
         let simple_public = filter.public_only
             && !filter.include_deleted
+            && filter.library == LibraryFilter::default()
             && filter.owner_id.is_none()
             && filter.album_id.is_none()
+            && filter.album_ids.is_none()
             && filter.query.is_none()
             && filter.tag.is_none()
             && filter.tags_any.is_empty()
@@ -1519,11 +1771,7 @@ impl Repo {
 
     /// 扩展随机图查询：支持相册、标签逻辑、方向/尺寸、时间窗口、排除 id、
     /// 加权新图与确定性种子。`count` 最多 50，避免一次请求把整库拖出来。
-    pub async fn random_images(
-        &self,
-        filter: &RandomFilter,
-        count: i64,
-    ) -> Result<Vec<ImageView>> {
+    pub async fn random_images(&self, filter: &RandomFilter, count: i64) -> Result<Vec<ImageView>> {
         let count = count.clamp(1, 50);
         // 无筛选的单张公开图继续走主键随机快路径，避免每次全表排序。
         let simple_public = count == 1
@@ -1556,8 +1804,7 @@ impl Repo {
         let (where_sql, args) = self.random_where(filter);
 
         if filter.weight_recent {
-            let sql =
-                format!("{IMAGE_VIEW_SQL}{where_sql} ORDER BY i.upload_time DESC LIMIT 500");
+            let sql = format!("{IMAGE_VIEW_SQL}{where_sql} ORDER BY i.upload_time DESC LIMIT 500");
             let rows = self.db.fetch_all(&sql, args).await?;
             let views: Vec<ImageView> = rows
                 .iter()
@@ -1572,20 +1819,20 @@ impl Repo {
                 filter.seed
             };
             let picks = weighted_indices(views.len(), count as usize, seed);
-            let mut chosen: Vec<ImageView> =
-                picks.into_iter().map(|index| views[index].clone()).collect();
+            let mut chosen: Vec<ImageView> = picks
+                .into_iter()
+                .map(|index| views[index].clone())
+                .collect();
             self.fill_random_tags(&mut chosen).await?;
             return Ok(chosen);
         }
 
-        let order = if filter.seed == 0 {
-            self.db
-                .sql_v("ORDER BY RANDOM()", "ORDER BY RAND()", "ORDER BY RANDOM()")
+        let (order, args) = if filter.seed == 0 {
+            (self.db.sql_v("ORDER BY RANDOM()", "ORDER BY RAND()", "ORDER BY RANDOM()"), args)
         } else {
-            // 用 seed 做一次稳定的伪随机排序：同一个 seed 的轮播顺序不会跳。
-            format!(
-                "ORDER BY ((i.id * 1103515245 + {}) % 2147483647)",
-                (filter.seed % 2_147_483_647) as i64
+            (
+                "ORDER BY (((i.id % 2147483647) * 1103515245 + ?) % 2147483647), i.id".to_string(),
+                args.int((filter.seed % 2_147_483_647) as i64),
             )
         };
         let sql = format!("{IMAGE_VIEW_SQL}{where_sql} {order} LIMIT ?");
@@ -1621,14 +1868,20 @@ impl Repo {
             builder = builder.and("i.owner_id = ?", move |args| args.int(owner_id));
         }
         if !filter.album_ids.is_empty() {
+            if filter.public_only {
+                builder = builder.and(PUBLIC_ALBUM, |args| args);
+            }
             let placeholders = vec!["?"; filter.album_ids.len()].join(", ");
             let ids = filter.album_ids.clone();
-            builder = builder.and(&format!("i.album_id IN ({placeholders})"), move |mut args| {
-                for id in &ids {
-                    args = args.int(*id);
-                }
-                args
-            });
+            builder = builder.and(
+                &format!("i.album_id IN ({placeholders})"),
+                move |mut args| {
+                    for id in &ids {
+                        args = args.int(*id);
+                    }
+                    args
+                },
+            );
         }
         if let Some(query) = filter
             .query
@@ -1636,42 +1889,15 @@ impl Repo {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            let pattern = like_pattern(query);
-            builder = builder.and(
-                "(i.title LIKE ? ESCAPE '\\' OR i.original_name LIKE ? ESCAPE '\\' \
-                  OR EXISTS (SELECT 1 FROM image_tags it JOIN tags t ON t.id = it.tag_id \
-                              WHERE it.image_id = i.id AND t.name LIKE ? ESCAPE '\\'))",
-                move |args| {
-                    args.text(pattern.clone())
-                        .text(pattern.clone())
-                        .text(pattern)
-                },
-            );
+            builder = search_images(builder, query, filter.public_only);
         }
-        for tag in &filter.tags_all {
-            let tag = tag.clone();
-            builder = builder.and(
-                "EXISTS (SELECT 1 FROM image_tags it JOIN tags t ON t.id = it.tag_id \
-                          WHERE it.image_id = i.id AND t.name = ?)",
-                move |args| args.text(tag),
-            );
-        }
-        if !filter.tags_any.is_empty() {
-            let placeholders = vec!["?"; filter.tags_any.len()].join(", ");
-            let tags = filter.tags_any.clone();
-            builder = builder.and(
-                &format!(
-                    "EXISTS (SELECT 1 FROM image_tags it JOIN tags t ON t.id = it.tag_id \
-                              WHERE it.image_id = i.id AND t.name IN ({placeholders}))"
-                ),
-                move |mut args| {
-                    for tag in &tags {
-                        args = args.text(tag.clone());
-                    }
-                    args
-                },
-            );
-        }
+        builder = filter_tags(
+            builder,
+            filter.public_only,
+            None,
+            &filter.tags_all,
+            &filter.tags_any,
+        );
         if let Some(tag) = &filter.exclude_tag {
             let tag = tag.clone();
             builder = builder.and(
@@ -1787,8 +2013,39 @@ impl Repo {
         if let Some(owner_id) = filter.owner_id {
             builder = builder.and("i.owner_id = ?", move |args| args.int(owner_id));
         }
+        let library = &filter.library;
+        if let Some(v) = &library.visibility {
+            builder = builder.and("i.visibility = ?", |args| args.text(v));
+        }
+        if let Some(v) = &library.mime {
+            builder = builder.and("b.mime_type = ?", |args| args.text(v));
+        }
+        if let Some(v) = library.min_bytes {
+            builder = builder.and("b.size >= ?", |args| args.int(v));
+        }
+        if let Some(v) = library.max_bytes {
+            builder = builder.and("b.size <= ?", |args| args.int(v));
+        }
+        if library.favorites {
+            builder = builder.and("EXISTS (SELECT 1 FROM favorite_images f WHERE f.owner_id = i.owner_id AND f.image_id = i.id)", |args| args);
+        }
+        if let Some(v) = library.orientation.as_deref() {
+            builder = builder.and(
+                match v {
+                    "landscape" => "b.width > b.height",
+                    "portrait" => "b.width < b.height",
+                    "square" => "b.width = b.height AND b.width > 0",
+                    _ => "1 = 0",
+                },
+                |args| args,
+            );
+        }
         if let Some(album_id) = filter.album_id {
             builder = builder.and("i.album_id = ?", move |args| args.int(album_id));
+        }
+        // 允许展示单张公开图不等于允许通过相册 id 枚举私有相册的成员。
+        if filter.album_ids.is_some() || (filter.public_only && filter.album_id.is_some()) {
+            builder = builder.and(PUBLIC_ALBUM, |args| args);
         }
         if let Some(album_ids) = &filter.album_ids {
             if album_ids.is_empty() {
@@ -1797,13 +2054,7 @@ impl Repo {
                 let placeholders = vec!["?"; album_ids.len()].join(", ");
                 let owned: Vec<i64> = album_ids.clone();
                 builder = builder.and(
-                    // 选中的相册必须仍是公开的：设置存的是 id，相册后来改成私有
-                    // 不能靠旧设置继续把图放上广场
-                    &format!(
-                        "i.album_id IN ({placeholders}) AND EXISTS (\
-                         SELECT 1 FROM albums pa WHERE pa.id = i.album_id \
-                         AND pa.visibility = 'public' AND pa.deleted_at IS NULL)"
-                    ),
+                    &format!("i.album_id IN ({placeholders})"),
                     move |mut args| {
                         for id in &owned {
                             args = args.int(*id);
@@ -1822,53 +2073,20 @@ impl Repo {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            let pattern = like_pattern(query);
-            builder = builder.and(
-                "(i.title LIKE ? ESCAPE '\\' OR i.original_name LIKE ? ESCAPE '\\' \
-                  OR EXISTS (SELECT 1 FROM image_tags it JOIN tags t ON t.id = it.tag_id \
-                              WHERE it.image_id = i.id AND t.name LIKE ? ESCAPE '\\'))",
-                move |args| {
-                    args.text(pattern.clone())
-                        .text(pattern.clone())
-                        .text(pattern)
-                },
-            );
+            builder = search_images(builder, query, filter.public_only);
         }
-        if let Some(tag) = filter
+        let tag = filter
             .tag
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            builder = builder.and(
-                "EXISTS (SELECT 1 FROM image_tags it JOIN tags t ON t.id = it.tag_id \
-                          WHERE it.image_id = i.id AND t.name = ?)",
-                move |args| args.text(tag),
-            );
-        }
-        if !filter.tags_any.is_empty() {
-            let placeholders = vec!["?"; filter.tags_any.len()].join(", ");
-            let tags = filter.tags_any.clone();
-            builder = builder.and(
-                &format!(
-                    "EXISTS (SELECT 1 FROM image_tags it JOIN tags t ON t.id = it.tag_id \
-                      WHERE it.image_id = i.id AND t.name IN ({placeholders}))"
-                ),
-                move |mut args| {
-                    for tag in &tags {
-                        args = args.text(tag.clone());
-                    }
-                    args
-                },
-            );
-        }
-        for tag in &filter.tags_all {
-            let tag = tag.clone();
-            builder = builder.and(
-                "EXISTS (SELECT 1 FROM image_tags it JOIN tags t ON t.id = it.tag_id                           WHERE it.image_id = i.id AND t.name = ?)",
-                move |args| args.text(tag),
-            );
-        }
+            .filter(|name| !name.is_empty());
+        builder = filter_tags(
+            builder,
+            filter.public_only,
+            tag,
+            &filter.tags_all,
+            &filter.tags_any,
+        );
         if let Some(ids) = &filter.ids {
             if ids.is_empty() {
                 builder = builder.and("1 = 0", |args| args);
@@ -2041,9 +2259,8 @@ impl Repo {
     pub async fn count_image_refs_for_blob(&self, blob_id: i64) -> Result<i64> {
         self.db
             .count(
-                "SELECT COUNT(*) AS total FROM images \
-                  WHERE blob_id = ? OR thumb_blob_id = ?",
-                Args::new().int(blob_id).int(blob_id),
+                "SELECT (SELECT COUNT(*) FROM images WHERE blob_id = ? OR thumb_blob_id = ?) + (SELECT COUNT(*) FROM team_images WHERE blob_id = ?) AS total",
+                Args::new().int(blob_id).int(blob_id).int(blob_id),
             )
             .await
     }

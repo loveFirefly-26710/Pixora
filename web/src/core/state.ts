@@ -6,7 +6,7 @@
  * 刷新整页在图片数几十的量级上是无感的。
  */
 
-import { request, cacheSite, currentCsrfToken, setCsrfToken, type ApiError } from "./api";
+import { request, cacheSite, currentCsrfToken, bindSession, type ApiError } from "./api";
 import { applySiteBackground } from "./background";
 import type { ImpersonatorInfo, SiteInfo, UserProfile } from "./types";
 
@@ -84,8 +84,8 @@ export function canOperateAccount(uid: string): boolean {
  * `visitor@pixora.invalid` 摆在列表和弹窗标题里既占宽度又读不懂。
  * 真实邮箱在详情页的基本信息里仍然看得到。
  */
-export function accountLabel(user: { guest?: boolean; email: string }): string {
-  return user.guest ? "访客" : user.email;
+export function accountLabel(user: { guest?: boolean; email: string;nickname?:string }): string {
+  return user.guest ? "访客" : (user.nickname||user.email.split("@")[0])+"（"+user.email+"）";
 }
 
 export function addons(): { baseUrl: string; uploadPrefix: string } {
@@ -158,6 +158,11 @@ export async function loadSite(): Promise<void> {
  * 站名改完要刷新才生效是不够的：它在浏览器标签页上，用户一眼就能看到。
  * 背景图同理——设置里存了却没有哪一行 CSS 用它，等于这个设置是摆设。
  */
+export function currentArt(slot:string):string {
+  const src=state.site?.page_art?.[slot]||"";
+  return /^\/api\/v1\/site\/background\/[a-zA-Z0-9_-]+(?:\?v=\d*)?$/.test(src)?src:"";
+}
+
 export function applySiteIdentity(): void {
   const site = state.site;
   if (!site) return;
@@ -172,6 +177,10 @@ export function applySiteIdentity(): void {
   }
 
   // 背景图：单图、多图轮播或本站随机图；独立固定层，不跟 body 背景抢层级
+  for(const slot of ["auth","overview","team","plaza","other"]){
+    const src=currentArt(slot)||"/firefly.webp";
+    document.documentElement.style.setProperty("--art-"+slot,'url("'+src+'")');
+  }
   applySiteBackground(site);
 }
 
@@ -194,16 +203,14 @@ export async function loadMe(): Promise<UserProfile | null> {
     }>("/me");
     state.user = payload.user;
     state.impersonator = payload.impersonator ?? null;
-    if (payload.csrf_token) setCsrfToken(payload.csrf_token);
+    bindSession(payload.csrf_token ?? currentCsrfToken());
     notify();
     return state.user;
   } catch (err) {
     const apiError = err as ApiError;
     if (apiError.status === 401) {
       // 会话超时/被吊销都走这里：清掉身份，让路由守卫把用户送回登录页
-      state.user = null;
-      state.impersonator = null;
-      notify();
+      setUser(null);
       return null;
     }
     throw err;
@@ -212,7 +219,11 @@ export async function loadMe(): Promise<UserProfile | null> {
 
 export function setUser(user: UserProfile | null): void {
   state.user = user;
-  if (!user) state.impersonator = null;
+  if (!user) {
+    state.impersonator = null;
+    state.viewingUid = null;
+    bindSession(null);
+  }
   notify();
 }
 
@@ -223,19 +234,13 @@ export function updateUser(patch: Partial<UserProfile>): void {
 }
 
 export function setViewingUid(uid: string | null): void {
-  state.viewingUid = uid;
+  state.viewingUid = uid===state.user?.uid?null:uid;
   notify();
 }
 
 /** 启动流程：站点 + 当前用户 + 条款状态。 */
 export async function bootstrap(): Promise<void> {
-  await loadSite();
-  if (currentCsrfToken() === null) setCsrfToken(null);
-  try {
-    await loadMe();
-  } catch {
-    state.user = null;
-  }
+  await Promise.all([loadSite(), loadMe().catch(() => setUser(null))]);
   state.ready = true;
   notify();
 }

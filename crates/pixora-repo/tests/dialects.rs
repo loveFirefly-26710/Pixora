@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use pixora_repo::db::{Db, DbDriver};
 use pixora_repo::model::{now, now_ts, status, visibility};
+use pixora_repo::repo::images::{ImageFilter, ImageSort, LibraryFilter, RandomFilter};
 use pixora_repo::repo::users::NewUser;
 use pixora_repo::repo::uploads::NewBlob;
 use pixora_repo::repo::{PageRequest, Repo};
@@ -36,7 +37,7 @@ fn targets() -> Vec<(DbDriver, String)> {
         .filter(|entry| !entry.is_empty())
         .map(|entry| {
             let driver = DbDriver::sniff(entry).unwrap_or_else(|| {
-                panic!("连接串 {entry} 的前缀认不出驱动，应形如 postgres:// 或 mysql:// 或 sqlite://")
+                panic!("连接串前缀无法识别，应使用 postgres://、mysql:// 或 sqlite://")
             });
             (driver, entry.to_string())
         })
@@ -156,11 +157,7 @@ async fn same_repository_code_runs_on_every_configured_dialect() {
             .await
             .unwrap();
         assert_eq!(blob.id, again.id, "{driver:?}：同内容实体必须复用同一行");
-        assert_eq!(
-            repo.count_blobs().await.unwrap() >= 1,
-            true,
-            "{driver:?}：实体计数"
-        );
+        assert!(repo.count_blobs().await.unwrap() >= 1, "{driver:?}：实体计数");
 
         // 引用计数增减与归零判断
         repo.inc_blob_ref(blob.id).await.unwrap();
@@ -237,7 +234,7 @@ async fn same_repository_code_runs_on_every_configured_dialect() {
 
         // 别人家的图不算数：预检按调用者自己的图库判
         let other = repo
-            .existing_hashes(user.id + 9999, &[sha.clone()])
+            .existing_hashes(user.id + 9999, std::slice::from_ref(&sha))
             .await
             .unwrap();
         assert!(
@@ -253,7 +250,7 @@ async fn same_repository_code_runs_on_every_configured_dialect() {
         // 按标签筛 + 模糊查询：走的是子查询与 LIKE ESCAPE，方言差异最容易暴露
         let by_tag = repo
             .list_images(
-                &pixora_repo::repo::images::ImageFilter {
+                &ImageFilter {
                     tag: Some("风景".to_string()),
                     public_only: true,
                     ..Default::default()
@@ -267,7 +264,7 @@ async fn same_repository_code_runs_on_every_configured_dialect() {
         // 多选标签按「任一命中」：广场标签云允许勾多个，不该要求全命中
         let by_tags = repo
             .list_images(
-                &pixora_repo::repo::images::ImageFilter {
+                &ImageFilter {
                     tags_any: vec!["不存在的标签".to_string(), "风景".to_string()],
                     public_only: true,
                     ..Default::default()
@@ -281,7 +278,7 @@ async fn same_repository_code_runs_on_every_configured_dialect() {
         // 全部命中：这张图只有「风景」，加上另一个标签就不该命中
         let by_all_tags = repo
             .list_images(
-                &pixora_repo::repo::images::ImageFilter {
+                &ImageFilter {
                     tags_all: vec!["风景".to_string()],
                     public_only: true,
                     ..Default::default()
@@ -293,7 +290,7 @@ async fn same_repository_code_runs_on_every_configured_dialect() {
         assert_eq!(by_all_tags.total, 1, "{driver:?}：多选标签全部命中");
         let by_all_missing = repo
             .list_images(
-                &pixora_repo::repo::images::ImageFilter {
+                &ImageFilter {
                     tags_all: vec!["风景".to_string(), "旅行".to_string()],
                     public_only: true,
                     ..Default::default()
@@ -306,7 +303,7 @@ async fn same_repository_code_runs_on_every_configured_dialect() {
 
         let by_query = repo
             .list_images(
-                &pixora_repo::repo::images::ImageFilter {
+                &ImageFilter {
                     query: Some("测试".to_string()),
                     ..Default::default()
                 },
@@ -315,6 +312,148 @@ async fn same_repository_code_runs_on_every_configured_dialect() {
             .await
             .unwrap();
         assert_eq!(by_query.total, 1, "{driver:?}：标题模糊查询");
+
+        // 大种子绑定参数与可见性在三种方言上共用一份断言。
+        for (keyword, public_only, expected) in [
+            ("测试图", true, 1),
+            ("IMG_0001", true, 0),
+            ("IMG_0001", false, 1),
+        ] {
+            let page = repo
+                .list_images(
+                    &ImageFilter {
+                        ids: Some(vec![image.id]),
+                        public_only,
+                        query: Some(keyword.into()),
+                        sort: ImageSort::Shuffle,
+                        seed: u64::MAX,
+                        ..Default::default()
+                    },
+                    PageRequest::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.total, expected, "{driver:?} {keyword} {public_only}");
+            assert_eq!(page.items.len() as i64, expected);
+        }
+        // 公开筛选按标签先找候选 id，个人图库按归属过滤，两条路径的逻辑应一致。
+        for public_only in [false, true] {
+            let mut filter = ImageFilter {
+                ids: Some(vec![image.id]),
+                public_only,
+                tag: Some(" 风景 ".into()),
+                query: Some("风".into()),
+                tags_any: vec!["旅行".into(), "风景".into()],
+                tags_all: vec!["风景".into()],
+                seed: u64::MAX - 1,
+                ..Default::default()
+            };
+            let page = repo
+                .list_images(&filter, PageRequest::default())
+                .await
+                .unwrap();
+            assert_eq!(page.total, 1, "{driver:?} {public_only}");
+            assert_eq!(page.items[0].id, image.id);
+            filter.tags_all.push("旅行".into());
+            assert_eq!(repo.count_images(&filter).await.unwrap(), 0);
+            let page = repo
+                .list_images(&filter, PageRequest::default())
+                .await
+                .unwrap();
+            assert_eq!(page.total, 0);
+            assert!(page.items.is_empty());
+        }
+
+        // 文件关联用于排序或筛选时必须在分页前生效，计数与列表应一致。
+        for sort in [
+            ImageSort::Shuffle,
+            ImageSort::Largest,
+            ImageSort::Smallest,
+            ImageSort::TypeAsc,
+            ImageSort::NameAsc,
+            ImageSort::Hottest,
+            ImageSort::Newest,
+            ImageSort::Oldest,
+        ] {
+            let mut filter = ImageFilter {
+                ids: Some(vec![image.id]),
+                public_only: true,
+                sort,
+                seed: 42,
+                ..Default::default()
+            };
+            let request = PageRequest::new(Some(1), Some(1), 20, 100);
+            assert_eq!(
+                repo.list_images(&filter, request).await.unwrap().items[0].id,
+                image.id
+            );
+            filter.library = LibraryFilter {
+                mime: Some("image/png".into()),
+                orientation: Some("square".into()),
+                min_bytes: Some(2048),
+                max_bytes: Some(2048),
+                ..Default::default()
+            };
+            assert_eq!(repo.count_images(&filter).await.unwrap(), 1);
+            assert_eq!(
+                repo.list_images(&filter, request).await.unwrap().items[0].id,
+                image.id
+            );
+            let next = repo
+                .list_images(&filter, PageRequest::new(Some(2), Some(1), 20, 100))
+                .await
+                .unwrap();
+            assert_eq!(next.total, 1);
+            assert!(next.items.is_empty());
+            filter.library.min_bytes = Some(2049);
+            assert_eq!(repo.count_images(&filter).await.unwrap(), 0);
+            assert!(repo
+                .list_images(&filter, request)
+                .await
+                .unwrap()
+                .items
+                .is_empty());
+        }
+        // 随机单图的快速路径也不能忽略文件条件。
+        let no_match = ImageFilter {
+            public_only: true,
+            library: LibraryFilter {
+                mime: Some(format!("test/{suffix}")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(repo.random_image(&no_match).await.unwrap().is_none());
+        let picks = repo
+            .random_images(
+                &RandomFilter {
+                    public_only: true,
+                    owner_id: Some(user.id),
+                    tags_any: vec!["风景".into(), "旅行".into()],
+                    tags_all: vec!["风景".into()],
+                    query: Some("风".into()),
+                    seed: 42,
+                    ..Default::default()
+                },
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0].id, image.id);
+
+        let access = repo
+            .image_access(image.id, Some(&[]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(access.owner_id, user.id);
+        assert!(access.public);
+        assert!(repo
+            .image_access(image.id, Some(&[album.id]))
+            .await
+            .unwrap()
+            .is_none());
 
         // ---- 7. 时间戳的字典序 = 时间序：按天分桶靠 substr ----
         let trend = repo.upload_trend(7).await.unwrap();

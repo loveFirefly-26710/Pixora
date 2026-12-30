@@ -57,11 +57,37 @@ async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let base_url_missing = config.base_url.is_none();
     let web_dir = config.web_dir.clone();
 
-    let state = AppState::bootstrap(config).await?;
+    let mut state = AppState::bootstrap(config.clone()).await?;
 
     // 后台任务：API 与 Worker 同进程，不引入 Redis 或独立 worker 容器
+    if std::env::args().any(|a| a == "--recover-admin") {
+        return recover_admin(&state).await;
+    }
+
+    if routes::vault::apply_pending(&state).await.map_err(std::io::Error::other)? {
+        state.repo.db().close().await;
+        state = AppState::bootstrap(config).await?;
+    }
+    let scheduler = state.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(err) = routes::vault::tick(&scheduler).await {
+                tracing::warn!(%err, "后台任务检查失败");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
     let tasks = pixora_queue::spawn(state.clone(), pixora_queue::QueueConfig::default());
 
+    let maintenance = state.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(err) = routes::teams::expire(&maintenance).await {
+                tracing::warn!(%err,"团队回收失败")
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        }
+    });
     let app = app::build(state.clone());
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -176,4 +202,76 @@ fn init_tracing(level: &str) {
 #[allow(dead_code)]
 pub fn router(state: Arc<AppState>) -> axum::Router {
     app::build(state)
+}
+
+async fn recover_admin(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err("只允许在服务器交互式终端恢复".into());
+    }
+    let uid = state.install_admin_uid().await?.ok_or("未找到安装管理员")?;
+    let u = state
+        .repo
+        .find_user_by_uid(&uid)
+        .await?
+        .ok_or("安装管理员不存在")?;
+    println!(
+        "即将重置安装管理员密码、双重验证和设备保护，并撤销所有会话与令牌。输入 RECOVER {uid} 确认"
+    );
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if line.trim() != format!("RECOVER {uid}") {
+        return Err("已取消".into());
+    }
+    let password = reset_install_account(state, &uid).await?;
+    println!(
+        "登录邮箱 {}，一次显示的临时密码 {password}。登录后立即修改密码并重新配置安全保护。",
+        u.email
+    );
+    Ok(())
+}
+
+async fn reset_install_account(
+    state: &AppState,
+    uid: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if state.install_admin_uid().await?.as_deref() != Some(uid) {
+        return Err("仅允许恢复安装管理员".into());
+    }
+    let u = state
+        .repo
+        .find_user_by_uid(uid)
+        .await?
+        .ok_or("安装管理员不存在")?;
+    let password = format!("Px9!{}", pixora_crypto::token::random_hex(20)?);
+    let hash = state.hash_password(&password).await?;
+    let db = state.repo.db();
+    let mut tx = db.pool().begin().await?;
+    if sqlx::query(&db.sql("UPDATE users SET role='admin',status='active',status_reason=NULL,password_hash=?,totp_secret=NULL,totp_enabled=0,login_fail_count=0,locked_until=NULL,must_change_password=1 WHERE id=? AND uid=?"))
+        .bind(hash).bind(u.id).bind(uid).execute(&mut *tx).await?.rows_affected()!=1{return Err("恢复目标已变化".into())}
+    for table in ["sessions", "recovery_codes", "api_tokens"] {
+        sqlx::query(&db.sql(&format!("DELETE FROM {table} WHERE user_id=?")))
+            .bind(u.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(&db.sql("DELETE FROM email_verifications WHERE email=?"))
+        .bind(&u.email)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    state
+        .settings
+        .set_bool(&routes::pref_key_new_device_guard(uid), false)
+        .await?;
+    state
+        .audit_detail(
+            "admin.recovery",
+            Some(u.id),
+            uid,
+            serde_json::json!({}),
+            None,
+        )
+        .await;
+    Ok(password)
 }

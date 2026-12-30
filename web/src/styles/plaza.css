@@ -1,0 +1,209 @@
+/* 广场统一以内容区宽度决定排布，歌单与侧栏展开也会收窄内容区。 */
+.plaza-pad {
+  container: plaza / inline-size;
+  padding-top: 4px;
+}
+.plaza-hero {
+  display: grid;
+  grid-template: "copy visual" 1fr "actions visual" auto / minmax(0, 1fr) minmax(290px, 39%);
+  align-items: end;
+  gap: 24px 12px;
+  padding: 6px 0 22px;
+  overflow: hidden;
+}
+.plaza-hero-copy { grid-area: copy }
+.plaza-hero .plaza-hero-title { font-size: clamp(48px, 6vw, 78px); margin: 14px 0 10px }
+.plaza-hero .plaza-hero-desc { color: var(--muted); font-size: 14px; font-weight: 450; margin: 0 }
+.plaza-hero .plaza-hero-actions {
+  grid-area: actions;
+  display: flex;
+  align-items: center;
+  align-self: start;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 0 0 clamp(36px, 4.6vw, 72px);
+}
+.plaza-hero .plaza-hero-actions .btn {
+  min-height: 44px;
+  padding: 0 18px;
+  gap: 8px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: 14px;
+}
+.plaza-hero-actions .btn.gho { color: var(--text); background: var(--surface) }
+.plaza-hero-actions .btn.gho:hover { border-color: var(--primary); background: var(--primary-soft) }
+.plaza-hero-actions .btn svg, .plaza-toolbar svg { width: 18px; height: 18px; flex: none }
+.plaza-hero-actions .btn.auto-roam { min-width: 168px; font-variant-numeric: tabular-nums }
+.plaza-hero-actions .auto-roam.on { color: var(--primary); border-color: var(--border-strong) }
+.roam-dial {
+  --turn: 0turn;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 2px;
+  border-radius: 50%;
+  color: var(--primary);
+  background: conic-gradient(currentColor var(--turn), var(--border) 0);
+}
+.roam-dial svg { background: var(--surface-solid); border-radius: 50%; stroke-width: 2.5 }
+.plaza-hero .plaza-hero-visual {
+  grid-area: visual;
+  align-self: center;
+  justify-self: center;
+  width: min(100%, 338px);
+  margin: 0;
+}
+.plaza-hero-visual .hero-frame { inset: 12% }
+.hero-artwork { width: 100%; height: 100%; position: relative; animation: music-spin 24s linear infinite paused }
+.hero-frame.is-playing .hero-artwork { animation-play-state: running }
+.hero-frame.is-playing .hero-artwork:has(.hero-preview-error) { animation: none }
+.hero-preview-error { padding: 5px 8px; margin: 10%; border-radius: 8px; font-size: 12px; line-height: 1.4; color: #fff; background: #061b1dcf }
+.plaza-pad .hero-chip { padding: 10px 14px; max-width: min(205px, 65%); background: var(--surface-solid) }
+.plaza-pad .hero-chip.one { right: -8%; top: 9% }
+.plaza-pad .hero-chip.two { left: -16%; bottom: 7% }
+.plaza-pad .hero-chip-title, .plaza-pad .hero-chip-sub { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.plaza-pad .hero-chip-title { margin: 0; font-family: inherit; font-size: 14px; font-weight: 600; line-height: 1.4 }
+.plaza-pad .hero-chip-sub { margin-top: 3px; font-size: 12px; font-family: inherit; color: var(--muted) }
+.plaza-results-head, .plaza-footer, .plaza-search, .plaza-tag-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.plaza-results-head { justify-content: space-between; flex-wrap: wrap; margin: 16px 0 }
+.plaza-results-head > :first-child { min-width: 0; overflow-wrap: anywhere }
+.plaza-footer { justify-content: center; padding: 24px 0 10px; color: var(--muted); font-size: 13px }
+.plaza-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 18px;
+  padding: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--shadow-soft);
+}
+.plaza-toolbar .plaza-search {
+  flex: 1 1 230px;
+  min-width: 0;
+  padding: 4px 4px 4px 12px;
+  border-radius: 10px;
+  background: var(--surface-solid);
+  color: var(--muted);
+  border: 1px solid var(--border-strong);
+}
+.plaza-search:focus-within { outline: 2px solid var(--primary); outline-offset: 1px }
+.plaza-pad .plaza-search input.f {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  box-shadow: none;
+}
+.plaza-pad .plaza-search .btn { color: var(--primary); background: var(--primary-soft); border: none; min-height: 32px; padding: 0 15px; border-radius: 7px }
+.plaza-pad .plaza-toolbar > :is(select, .btn) { height: 42px; border-radius: 10px; padding-block: 6px; font-size: 14px }
+.plaza-pad .plaza-toolbar > select.f { min-width: 0; width: auto; background-color: var(--surface-solid) }
+.plaza-tag-toggle[aria-expanded="true"] { background: var(--primary-soft); color: var(--primary) }
+.plaza-pad .plaza-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 14px;
+  margin: -8px 0 16px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface-solid);
+}
+.plaza-tag-controls { flex: 1 1 100%; margin-bottom: 4px }
+.plaza-tag-controls .plaza-tag-search { max-width: 260px; min-width: 0 }
+.plaza-pad .plaza-tags .chip { max-width: 100%; overflow-wrap: anywhere; white-space: normal; font-size: 13px; min-height: 34px }
+.plaza-pad .plaza-tags-label, .plaza-pad .plaza-tags-mode-label, .plaza-pad .plaza-tags-hint { color: var(--muted); letter-spacing: 0; font-size: 13px }
+.plaza-pad .igrid { overflow-anchor: none; --plaza-gap: 14px }
+.plaza-pad .tile .ph { width: 100% }
+.plaza-pad .tile .meta { width: 100%; min-width: 0; padding: 11px 13px }
+.plaza-pad .tile .meta .s, .plaza-pad .tile .meta .s .v { color: var(--muted); font-family: inherit; font-size: 12px; line-height: 1.5 }
+.plaza-pad .tile .meta .s .tag { overflow: hidden; text-overflow: ellipsis; max-width: 100% }
+@media (prefers-reduced-motion: no-preference) {
+  .plaza-pad .plaza-in, .plaza-pad .roam-in {
+    animation: plaza-enter .36s ease-out var(--stagger, 0s) backwards;
+  }
+  @keyframes plaza-enter { from { opacity: .35; translate: 0 4px } }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hero-artwork { animation: none }
+  .hero-frame-inner img { transition: none }
+}
+@container plaza (max-width: 850px) {
+  .plaza-hero {
+    grid-template: "copy visual" auto "actions visual" auto / minmax(0, 1fr) minmax(180px, 32%);
+    gap: 16px;
+    padding-block: 14px 22px;
+  }
+  .plaza-hero .plaza-hero-title { font-size: clamp(42px, 7.8cqi, 62px) }
+  .plaza-hero .plaza-hero-actions { margin: 0 0 22px; gap: 8px }
+  .plaza-hero .plaza-hero-actions .btn { padding-inline: 13px; font-size: 13px }
+  .plaza-hero-actions .btn.auto-roam { min-width: 152px }
+  .plaza-pad .hero-chip { display: none }
+  .plaza-toolbar { gap: 8px }
+  .plaza-toolbar .plaza-search { flex-basis: 100% }
+  .plaza-pad .plaza-toolbar > select.f { flex: 1 }
+}
+@container plaza (max-width: 610px) {
+  .plaza-hero {
+    grid-template: "copy visual" auto "actions actions" auto / minmax(0, 1fr) 34%;
+    gap: 16px 5px;
+    padding-block: 8px 20px;
+  }
+  .plaza-hero-copy { align-self: center }
+  .plaza-hero .plaza-hero-title { font-size: clamp(32px, 12cqi, 52px); margin: 10px 0 6px }
+  .plaza-hero .plaza-hero-desc { font-size: 13px }
+  .plaza-hero .plaza-hero-visual { max-width: 152px; justify-self: end }
+  .plaza-hero-visual .hero-frame { padding: 2px; box-shadow: 0 0 0 4px var(--primary-soft) }
+  .plaza-hero-visual .hero-frame::after { inset: 2px }
+  .plaza-hero .plaza-hero-actions { margin: 0; gap: 6px; flex-wrap: nowrap }
+  .plaza-hero .plaza-hero-actions .btn { min-width: 0; flex: 1 0 auto; padding-inline: 7px; gap: 5px; font-size: 13px; min-height: 40px }
+  .plaza-hero-actions .plaza-random svg { display: none }
+  .plaza-hero .plaza-hero-actions .auto-roam { flex-grow: 2 }
+  .plaza-pad .plaza-toolbar { padding: 8px; margin-bottom: 12px; gap: 6px }
+  .plaza-pad .plaza-toolbar > :is(select.f, .btn) { font-size: 13px; height: 38px; padding-inline: 8px }
+  .plaza-pad .plaza-toolbar > select.f { flex: 1 1 0; padding-right: 22px }
+  .plaza-pad .plaza-toolbar > select.plaza-sort { flex-grow: 3; max-width: none }
+  .plaza-pad .plaza-toolbar .plaza-columns { display: none }
+  .plaza-tag-toggle svg { display: none }
+  .plaza-pad .plaza-search input.f, .plaza-tag-search { font-size: 16px }
+  .plaza-pad .plaza-search input::placeholder { font-size: 13px }
+  .plaza-pad .igrid { --plaza-gap: 9px; grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .plaza-pad .tile .meta { padding: 9px }
+  .plaza-pad .tile .meta .s, .plaza-pad .tile .meta .s .v { font-size: 11px }
+  .plaza-pad .tile .meta .n { font-size: 14px }
+}
+@container plaza (max-width: 310px) {
+  .plaza-hero .plaza-hero-actions .btn { font-size: 12px; padding-inline: 5px }
+  .roam-dial { display: none }
+  .plaza-pad .plaza-toolbar > :is(.btn,select.f) { font-size: 12px; padding-left: 6px }
+  .plaza-pad .plaza-toolbar > .btn { padding-right: 6px }
+}
+
+@media (max-width: 350px) {
+  .app .navbar:not(.px-nav) { gap: 5px; padding-inline: 8px }
+  .app .navbar:not(.px-nav) .logo-lockup { gap: 5px }
+  .app .navbar:not(.px-nav) .logo-sub { display: none }
+}
+
+@supports not (container-type: inline-size) {
+  @media (max-width: 850px) {
+    .plaza-hero { grid-template: "copy visual" auto "actions actions" auto / minmax(0,1fr) 32%; gap: 16px }
+    .plaza-hero .plaza-hero-title { font-size: clamp(32px, 10vw, 56px) }
+    .plaza-hero .plaza-hero-actions { margin: 0; gap: 6px }
+    .plaza-hero .plaza-hero-actions .btn { font-size: 13px; padding: 0 9px; min-width: auto }
+    .plaza-toolbar .plaza-search { flex: 1 1 100% }
+    .plaza-pad .hero-chip, .plaza-pad .plaza-columns { display: none }
+    .plaza-pad .igrid { grid-template-columns: repeat(2,minmax(0,1fr)) }
+  }
+}

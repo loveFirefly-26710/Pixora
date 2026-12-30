@@ -25,7 +25,15 @@ pub mod music;
 pub mod oauth;
 pub mod public;
 pub mod recycle;
+pub mod reports;
+pub mod sharing;
+pub mod share_management;
+pub mod teams;
+pub mod console;
+pub mod jobs;
+pub mod vault;
 pub mod upload;
+pub mod v2;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -445,7 +453,11 @@ pub async fn user_view(
     state: &Arc<AppState>,
     user: &User,
 ) -> pixora_core::Result<serde_json::Value> {
+    let group = state.group_for(user.id).await?;
+    let cap = group.as_ref().map_or(0, |g| g.policy.quota_cap);
     let stats = state.repo.user_stats(user.id).await?;
+    let nickname=console::name(state,user.id).await?;
+    let invitations=state.repo.db().count("SELECT COUNT(*) AS total FROM team_members WHERE user_id=? AND pending=1",pixora_repo::Args::new().int(user.id)).await?;
     let limits = state.repo.effective_policy(user).await?;
     // 上传策略（单文件上限、单批张数、像素上限、格式白名单、并发数）按生效值给：
     // 客户端的上传队列据此限流，不能再拿 /site 里的全局值当自己的额度
@@ -454,6 +466,7 @@ pub async fn user_view(
 
     Ok(serde_json::json!({
         "id": user.id,
+        "nickname":nickname,"invitations":invitations,
         "uid": user.uid,
         "email": user.email,
         "role": user.role,
@@ -469,7 +482,8 @@ pub async fn user_view(
         "must_change_password": user.must_change_password,
         "login_alert": login_alert,
         "new_device_guard": new_device_guard,
-        "quota_bytes": user.quota_bytes,
+        "group": group,
+        "quota_bytes": if cap > 0 { cap.min(user.quota_bytes) } else { user.quota_bytes },
         "used_bytes": user.used_bytes,
         "stats": {
             "album_count": stats.album_count,
@@ -479,7 +493,9 @@ pub async fn user_view(
         },
         "limits": {
             "api_per_minute": limits.api_per_minute,
+            "api_read_per_minute": limits.api_read_per_minute,
             "upload_per_minute": limits.upload_per_minute,
+            "upload_per_hour": limits.upload_per_hour,
             "upload_per_day": limits.upload_per_day,
             "upload_bytes_per_day": limits.upload_bytes_per_day,
             // 下面这些是「生效的上传策略」，可能被单用户覆盖过，
@@ -568,6 +584,7 @@ pub async fn audit_admin_view(
 
 #[cfg(test)]
 mod tests {
+    mod share_management;
     use super::*;
 
     use axum::body::Body;
@@ -580,7 +597,7 @@ mod tests {
     use tower::ServiceExt;
 
     /// 1x1 的合法 PNG（魔数与 IHDR 都真，足以过服务端的嗅探与尺寸解析）。
-    const PNG_1X1: &[u8] = &[
+    pub(super) const PNG_1X1: &[u8] = &[
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
         0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
@@ -591,6 +608,9 @@ mod tests {
     /// 真实 SQLite + 本地目录的实例：迁移、设置、存储装配都走真代码。
     /// 每个测试用独立的临时目录，测试之间不共享状态。
     async fn test_state() -> (Arc<AppState>, tempfile::TempDir) {
+        state_with_key(None).await
+    }
+    pub(super) async fn state_with_key(master_key:Option<pixora_crypto::MasterKey>) -> (Arc<AppState>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("临时目录");
         let dsn = dir.path().join("pixora-routes.db");
         let config = pixora_core::config::Config {
@@ -599,7 +619,7 @@ mod tests {
             db_dsn: dsn.to_string_lossy().to_string(),
             db_max_connections: 2,
             data_dir: dir.path().join("data"),
-            master_key: None,
+            master_key,
             key_source: pixora_core::config::KeySource::Missing,
             install_token: "test-install-token".into(),
             install_token_source: "test".into(),
@@ -612,7 +632,6 @@ mod tests {
             accel_prefix: None,
             secure_cookies: false,
             samesite: pixora_core::config::SameSite::Lax,
-            dev_return_codes: false,
             log_level: "error".into(),
         };
         let state = AppState::bootstrap(config).await.expect("装配 AppState");
@@ -624,7 +643,7 @@ mod tests {
         crate::app::build(state)
     }
 
-    async fn add_user(state: &Arc<AppState>, email: &str, uid: &str, admin: bool) -> User {
+    pub(super) async fn add_user(state: &Arc<AppState>, email: &str, uid: &str, admin: bool) -> User {
         let user = state
             .repo
             .create_user(&NewUser {
@@ -650,7 +669,7 @@ mod tests {
     ///
     /// 服务端只存令牌的哈希，所以这里自己生成明文令牌再按同一算法存哈希，
     /// 走的是与登录完全相同的鉴权路径。
-    async fn login_cookie(state: &Arc<AppState>, user: &User) -> String {
+    pub(super) async fn login_cookie(state: &Arc<AppState>, user: &User) -> String {
         let token = format!("pxs_test_{}", user.uid);
         state
             .repo
@@ -849,6 +868,8 @@ mod tests {
         let user = add_user(&state, "chenyu@example.com", "1001", false).await;
         let cookie = login_cookie(&state, &user).await;
 
+        let denied = app(state.clone()).oneshot(get("/api/v1/admin/hooks", Some(&cookie))).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
         let response = app(state)
             .oneshot(get("/api/v1/admin/users", Some(&cookie)))
             .await
@@ -856,6 +877,41 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let body = body_json(response).await;
         assert_error(&body, "FORBIDDEN");
+    }
+
+    #[tokio::test]
+    async fn logout_protects_sessions_and_is_idempotent() {
+        let (state, _dir) = test_state().await;
+        let user = add_user(&state, "logout@example.com", "1024", false).await;
+        let cookie = login_cookie(&state, &user).await;
+        let router = app(state);
+        for (csrf, expected) in [
+            (None, StatusCode::FORBIDDEN),
+            (Some("incorrect"), StatusCode::FORBIDDEN),
+            (Some("csrf-1024"), StatusCode::OK),
+            (Some("csrf-1024"), StatusCode::OK),
+        ] {
+            let request = post_json("/api/v1/auth/logout", Some(&cookie), csrf, serde_json::json!({}));
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected);
+            let me = router.clone().oneshot(get("/api/v1/me", Some(&cookie))).await.unwrap();
+            assert_eq!(me.status().is_success(), expected == StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn json_requests_are_bounded_and_session_data_is_not_cached() {
+        let (state, _dir) = test_state().await;
+        let router = app(state);
+        let response = router.clone().oneshot(get("/api/v1/me", None)).await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        let oversized = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/login")
+            .header("content-type", "application/json")
+            .body(Body::from(" ".repeat(2 * 1024 * 1024 + 1)))
+            .unwrap();
+        assert_eq!(router.oneshot(oversized).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
@@ -879,7 +935,7 @@ mod tests {
         let data = &body["data"];
         assert_eq!(data["name"], "Pixora");
         assert_eq!(data["base_url"], "https://img.example.com");
-        assert_eq!(data["registration_open"], true);
+        assert_eq!(data["registration_open"], false, "未设置注册邮箱白名单默认拒绝");
         assert_eq!(data["installed"], false);
         assert_eq!(data["terms"]["required"], false, "未登录时不要求同意条款");
         assert!(data["formats"]
@@ -936,13 +992,180 @@ mod tests {
             .set_bool(pixora_core::settings::keys::PLAZA_PUBLIC, false)
             .await
             .expect("关闭广场");
-        let closed = app(state)
-            .oneshot(get("/api/v1/plaza", None))
+        for uri in [
+            "/api/v1/plaza",
+            "/api/v1/tags?scope=plaza",
+            "/api/v1/images",
+            "/api/v1/images/999",
+            "/api/v1/random",
+        ] {
+            let closed = app(state.clone()).oneshot(get(uri, None)).await.unwrap();
+            assert_eq!(closed.status(), StatusCode::FORBIDDEN, "{uri}");
+            assert_error(&body_json(closed).await, "FORBIDDEN");
+        }
+        let user = add_user(&state, "plaza@example.com", "8900", false).await;
+        let cookie = login_cookie(&state, &user).await;
+        for uri in ["/api/v1/plaza", "/api/v1/tags?scope=plaza", "/api/v1/images"] {
+            let res = app(state.clone()).oneshot(get(uri, Some(&cookie))).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plaza_discovery_preserves_private_metadata_and_rechecks_visibility() {
+        use pixora_core::images::Viewer;
+        use pixora_core::settings::keys::PLAZA_ALBUM_IDS;
+
+        let (state, _dir) = test_state().await;
+        let owner = add_user(&state, "plaza-owner@example.com", "8901", false).await;
+        let cookie = login_cookie(&state, &owner).await;
+        let other = add_user(&state, "plaza-other@example.com", "8902", false).await;
+        let other_cookie = login_cookie(&state, &other).await;
+        let upload = app(state.clone())
+            .oneshot(multipart_form(
+                "/api/v1/upload",
+                MultipartAuth::Session { cookie: &cookie, csrf: "csrf-8901" },
+                PNG_1X1,
+                "private-marker.png",
+                &[("visibility", "public"), ("tags", "urban,sea")],
+                None,
+            ))
             .await
-            .expect("发请求");
-        assert_eq!(closed.status(), StatusCode::FORBIDDEN);
-        let body = body_json(closed).await;
-        assert_error(&body, "FORBIDDEN");
+            .unwrap();
+        let uploaded = body_json(upload).await;
+        let id = uploaded["data"]["id"].as_i64().unwrap_or_else(|| panic!("{uploaded}"));
+        let path = format!("/api/v1/images/{id}");
+        let read = |uri: &str, cookie: Option<&str>| app(state.clone()).oneshot(get(uri, cookie));
+        let by_title = "/api/v1/plaza?q=urban&sort=shuffle&seed=9223372036854775807";
+        let public = body_json(read(by_title, None).await.unwrap()).await;
+        assert_eq!(public["meta"]["total"], 1, "{public}");
+        let item = &public["data"][0];
+        assert_eq!(item["id"], id);
+        for key in ["owner_uid", "owner_id", "storage_driver"] {
+            assert!(item.get(key).is_none(), "{public}");
+        }
+        assert!(item["original_name"].is_null() && item["album_name"].is_null());
+        for guest in [None, Some(other_cookie.as_str())] {
+            let detail = body_json(read(&path, guest).await.unwrap()).await;
+            assert_eq!(detail["data"]["id"], id, "{detail}");
+            assert!(detail["data"].get("owner_uid").is_none());
+            assert!(detail["data"].get("storage_driver").is_none());
+            assert!(detail["data"]["original_name"].is_null());
+            assert!(!detail.to_string().contains("private-marker"));
+        }
+        for uri in ["/api/v1/plaza?q=private-marker", "/api/v1/images?q=private-marker"] {
+            let result = body_json(read(uri, None).await.unwrap()).await;
+            assert_eq!(result["meta"]["total"], 0, "{result}");
+        }
+        for uri in ["/api/v1/random?q=private-marker", "/api/v1/random?scope=plaza&q=private-marker"] {
+            assert_eq!(read(uri, None).await.unwrap().status(), StatusCode::NOT_FOUND);
+        }
+        let random = body_json(read("/api/v1/random?format=json&q=sea", None).await.unwrap()).await;
+        assert_eq!(random["data"]["id"], id, "{random}");
+        assert!(random["data"].get("owner_uid").is_none());
+        let mine = body_json(read("/api/v1/images?q=private-marker", Some(&cookie)).await.unwrap()).await;
+        assert_eq!(mine["data"][0]["owner_uid"], owner.uid, "{mine}");
+        assert_eq!(mine["data"][0]["original_name"], "private-marker.png");
+        let detail = body_json(read(&path, Some(&cookie)).await.unwrap()).await;
+        assert_eq!(detail["data"]["storage_driver"], "local");
+
+        state.settings.set(PLAZA_ALBUM_IDS, "99999").await.unwrap();
+        for uri in ["/api/v1/plaza", "/api/v1/images", "/api/v1/tags?scope=plaza"] {
+            let body = body_json(read(uri, None).await.unwrap()).await;
+            assert_eq!(body["data"], serde_json::json!([]), "{uri} {body}");
+        }
+        for uri in [path.as_str(), "/api/v1/random?scope=plaza"] {
+            assert_eq!(read(uri, None).await.unwrap().status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        assert!(matches!(state.record_view(&Viewer::Anonymous, id).await, Err(pixora_core::AppError::NotFound(_))));
+        assert_eq!(read(&path, Some(&cookie)).await.unwrap().status(), StatusCode::OK);
+
+        state.settings.set(PLAZA_ALBUM_IDS, "").await.unwrap();
+        state.delete_image(&Viewer::User(owner), id).await.unwrap();
+        for who in [None, Some(cookie.as_str())] {
+            assert_eq!(read(&path, who).await.unwrap().status(), StatusCode::NOT_FOUND);
+        }
+        assert!(matches!(state.record_view(&Viewer::Anonymous, id).await, Err(pixora_core::AppError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn plaza_album_selection_does_not_disclose_private_membership() {
+        use pixora_core::images::Viewer;
+        use pixora_core::settings::keys::PLAZA_ALBUM_IDS;
+        use pixora_repo::repo::albums::{AlbumPatch, NewAlbum};
+
+        let (state, _dir) = test_state().await;
+        let user = add_user(&state, "plaza-album@example.com", "8903", false).await;
+        let cookie = login_cookie(&state, &user).await;
+        let album = state.repo.create_album(&NewAlbum {
+            owner_id: user.id,
+            name: "未公开的目录名".into(),
+            slug: "restricted".into(),
+            description: None,
+            visibility: "public".into(),
+            sort_order: 0,
+        }).await.unwrap();
+        let album_id = album.id.to_string();
+        let uploaded = app(state.clone()).oneshot(multipart_form(
+            "/api/v1/upload",
+            MultipartAuth::Session { cookie: &cookie, csrf: "csrf-8903" },
+            PNG_1X1,
+            "plaza.png",
+            &[("visibility", "public"), ("album_id", &album_id), ("tags", "city")],
+            None,
+        )).await.unwrap();
+        let body = body_json(uploaded).await;
+        let id = body["data"]["id"].as_i64().unwrap_or_else(|| panic!("{body}"));
+        let path = format!("/api/v1/images/{id}");
+        let list = format!("/api/v1/images?album_id={album_id}");
+        let random = format!("/api/v1/random?scope=plaza&album_id={album_id}&format=json");
+        let read = |url: &str, cookie: Option<&str>| app(state.clone()).oneshot(get(url, cookie));
+
+        // 相册参数不能覆盖已选的广场范围，即使相册本身仍然公开。
+        state.settings.set(PLAZA_ALBUM_IDS, "99999").await.unwrap();
+        assert_eq!(read(&random, None).await.unwrap().status(), StatusCode::NOT_FOUND);
+        state.settings.set(PLAZA_ALBUM_IDS, &album_id).await.unwrap();
+        assert_eq!(read(&random, None).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(body_json(read(&list, None).await.unwrap()).await["meta"]["total"], 1);
+        assert_eq!(state.record_view(&Viewer::Anonymous, id).await.unwrap(), 1);
+
+        state.repo.update_album(album.id, &AlbumPatch {
+            visibility: Some("private".into()),
+            ..Default::default()
+        }).await.unwrap();
+        for url in [&path, &random] {
+            assert_eq!(read(url, None).await.unwrap().status(), StatusCode::NOT_FOUND);
+        }
+        for url in [list.as_str(), "/api/v1/plaza", "/api/v1/tags?scope=plaza"] {
+            assert_eq!(body_json(read(url, None).await.unwrap()).await["data"], serde_json::json!([]));
+        }
+        assert!(matches!(state.record_view(&Viewer::Anonymous, id).await, Err(pixora_core::AppError::NotFound(_))));
+        let owner = body_json(read(&path, Some(&cookie)).await.unwrap()).await;
+        assert_eq!(owner["data"]["album_name"], album.name);
+        assert_eq!(owner["data"]["views"], 2);
+
+        // 未限制广场时，公开图仍可独立浏览，不能由相册 id 反查其归属。
+        state.settings.set(PLAZA_ALBUM_IDS, "").await.unwrap();
+        let detail = body_json(read(&path, None).await.unwrap()).await;
+        assert_eq!(detail["data"]["id"], id);
+        assert!(detail["data"]["album"].is_null());
+        assert_eq!(detail["data"]["siblings"], serde_json::json!([]));
+        assert!(!detail.to_string().contains(&album.name));
+        assert_eq!(body_json(read(&list, None).await.unwrap()).await["meta"]["total"], 0);
+        assert_eq!(body_json(read(&list, Some(&cookie)).await.unwrap()).await["meta"]["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn plaza_limits_search_work_before_running_queries() {
+        let (state, _dir) = test_state().await;
+        let tags = (0..41).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        for endpoint in ["plaza", "random"] {
+            for query in [format!("q={}", "a".repeat(121)), format!("tags={tags}"), format!("tag={}", "x".repeat(33))] {
+                let uri = format!("/api/v1/{endpoint}?{query}");
+                let result = app(state.clone()).oneshot(get(&uri, None)).await.unwrap();
+                assert_eq!(result.status(), StatusCode::BAD_REQUEST, "{uri}");
+            }
+        }
     }
 
     /// 带 Bearer 令牌的 multipart 上传请求。
@@ -1276,7 +1499,7 @@ mod tests {
         );
     }
 
-    /// 上传链路端到端：Bearer 鉴权 → multipart 收件 → 魔数与尺寸解析 →
+    /// 上传链路端到端：登录鉴权 → multipart 收件 → 魔数与尺寸解析 →
     /// 内容寻址落盘。同内容的第二份要命中去重：物理文件只有一份，
     /// 但各自生成独立的图片记录。
     #[tokio::test]
@@ -1335,27 +1558,12 @@ mod tests {
         let user = add_user(&state, "upload@example.com", "8402", false).await;
 
         // 库内只存哈希：按与登录相同的算法存一遍，走的是真鉴权路径
-        let plaintext = "px_live_test_upload_token";
-        state
-            .repo
-            .create_api_token(&NewApiToken {
-                user_id: user.id,
-                name: "测试上传".into(),
-                token_hash: pixora_crypto::token::token_hash(plaintext),
-                display: "px_live_test…".into(),
-                scopes: vec!["upload".into(), "read".into()],
-                expires_at: None,
-            })
-            .await
-            .expect("签发令牌");
+        let cookie=login_cookie(&state,&user).await;
+        let csrf=format!("csrf-{}",user.uid);
+        let session=MultipartAuth::Session{cookie:&cookie,csrf:&csrf};
 
         let first = app(state.clone())
-            .oneshot(multipart_upload(
-                "/api/v1/upload",
-                plaintext,
-                PNG_1X1,
-                "pixel.png",
-            ))
+            .oneshot(multipart_form("/api/v1/upload",session,PNG_1X1,"pixel.png",&[],None))
             .await
             .expect("发请求");
         assert_eq!(first.status(), StatusCode::OK);
@@ -1393,12 +1601,7 @@ mod tests {
 
         // 同内容再传一次：命中去重，独立图片记录，直链不变
         let second = app(state.clone())
-            .oneshot(multipart_upload(
-                "/api/v1/upload",
-                plaintext,
-                PNG_1X1,
-                "pixel.png",
-            ))
+            .oneshot(multipart_form("/api/v1/upload",session,PNG_1X1,"pixel.png",&[],None))
             .await
             .expect("发请求");
         let second = body_json(second).await;
@@ -1419,24 +1622,14 @@ mod tests {
     async fn public_image_views_count_for_owner_and_guests() {
         let (state, _dir) = test_state().await;
         let user = add_user(&state, "views@example.com", "8405", false).await;
-        let plaintext = "px_live_test_views_token";
-        state
-            .repo
-            .create_api_token(&NewApiToken {
-                user_id: user.id,
-                name: "浏览量测试".into(),
-                token_hash: pixora_crypto::token::token_hash(plaintext),
-                display: "px_live_views…".into(),
-                scopes: vec!["upload".into(), "read".into()],
-                expires_at: None,
-            })
-            .await
-            .expect("签发令牌");
+        let cookie=login_cookie(&state,&user).await;
+        let csrf=format!("csrf-{}",user.uid);
+        let session=MultipartAuth::Session{cookie:&cookie,csrf:&csrf};
 
         let uploaded = app(state.clone())
             .oneshot(multipart_form(
                 "/api/v1/upload",
-                MultipartAuth::Token(plaintext),
+                session,
                 PNG_1X1,
                 "pixel.png",
                 &[("visibility", "public")],
@@ -1455,7 +1648,7 @@ mod tests {
                     Request::builder()
                         .method("GET")
                         .uri(format!("/api/v1/images/{id}"))
-                        .header("authorization", format!("Bearer {plaintext}"))
+                        .header("cookie",&cookie)
                         .body(Body::empty())
                         .expect("构造请求"),
                 )
@@ -1487,19 +1680,9 @@ mod tests {
         let (state, _dir) = test_state().await;
         let user = add_user(&state, "policy@example.com", "8403", false).await;
 
-        let plaintext = "px_live_test_policy_token";
-        state
-            .repo
-            .create_api_token(&NewApiToken {
-                user_id: user.id,
-                name: "策略测试".into(),
-                token_hash: pixora_crypto::token::token_hash(plaintext),
-                display: "px_live_policy…".into(),
-                scopes: vec!["upload".into(), "read".into()],
-                expires_at: None,
-            })
-            .await
-            .expect("签发令牌");
+        let cookie=login_cookie(&state,&user).await;
+        let csrf=format!("csrf-{}",user.uid);
+        let session=MultipartAuth::Session{cookie:&cookie,csrf:&csrf};
 
         // 站点白名单收紧到不含 png：这个用户先被拦住
         state
@@ -1508,12 +1691,7 @@ mod tests {
             .await
             .expect("站点格式白名单");
         let blocked = app(state.clone())
-            .oneshot(multipart_upload(
-                "/api/v1/upload",
-                plaintext,
-                PNG_1X1,
-                "pixel.png",
-            ))
+            .oneshot(multipart_form("/api/v1/upload",session,PNG_1X1,"pixel.png",&[],None))
             .await
             .expect("发请求");
         let blocked = body_json(blocked).await;
@@ -1535,12 +1713,7 @@ mod tests {
             .await
             .expect("写用户覆盖");
         let allowed = app(state.clone())
-            .oneshot(multipart_upload(
-                "/api/v1/upload",
-                plaintext,
-                PNG_1X1,
-                "pixel.png",
-            ))
+            .oneshot(multipart_form("/api/v1/upload",session,PNG_1X1,"pixel.png",&[],None))
             .await
             .expect("发请求");
         assert_eq!(allowed.status(), StatusCode::OK, "单独放开后应当能传");
@@ -1553,7 +1726,7 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri("/api/v1/me")
-                    .header("authorization", format!("Bearer {plaintext}"))
+                    .header("cookie",&cookie)
                     .body(Body::empty())
                     .expect("构造请求"),
             )
@@ -1592,12 +1765,7 @@ mod tests {
             .await
             .expect("写用户覆盖");
         let too_big = app(state.clone())
-            .oneshot(multipart_upload(
-                "/api/v1/upload",
-                plaintext,
-                PNG_1X1,
-                "pixel.png",
-            ))
+            .oneshot(multipart_form("/api/v1/upload",session,PNG_1X1,"pixel.png",&[],None))
             .await
             .expect("发请求");
         let too_big = body_json(too_big).await;
@@ -1619,12 +1787,7 @@ mod tests {
             .await
             .expect("写用户覆盖");
         let pixels = app(state.clone())
-            .oneshot(multipart_upload(
-                "/api/v1/upload",
-                plaintext,
-                PNG_1X1,
-                "pixel.png",
-            ))
+            .oneshot(multipart_form("/api/v1/upload",session,PNG_1X1,"pixel.png",&[],None))
             .await
             .expect("发请求");
         let pixels = body_json(pixels).await;
@@ -1640,12 +1803,7 @@ mod tests {
             .await
             .expect("删用户覆盖");
         let restored = app(state.clone())
-            .oneshot(multipart_upload(
-                "/api/v1/upload",
-                plaintext,
-                PNG_1X1,
-                "pixel.png",
-            ))
+            .oneshot(multipart_form("/api/v1/upload",session,PNG_1X1,"pixel.png",&[],None))
             .await
             .expect("发请求");
         let restored = body_json(restored).await;
@@ -1733,7 +1891,1155 @@ mod tests {
 
     /// 访客上传只有公开一种：那个账号登不进来，私有图片传完谁也看不见。
     #[tokio::test]
-    async fn guest_uploads_are_always_public() {
+    async fn v2_session_issues_isolated_revocable_grants() {
+        let (s, _dir) = test_state().await;
+        let user = add_user(&s, "grant@example.com", "8673", false).await;
+        let cookie = login_cookie(&s, &user).await;
+        let router = app(s.clone());
+        let issue = |scopes: Vec<&str>| {
+            post_json(
+                "/api/v1/me/tokens",
+                Some(&cookie),
+                Some("csrf-8673"),
+                serde_json::json!({"name": "Test", "scopes": scopes, "expires_in_days": 7}),
+            )
+        };
+        let mixed = router
+            .clone()
+            .oneshot(issue(vec!["v2:read", "write"]))
+            .await
+            .unwrap();
+        assert_eq!(mixed.status(), StatusCode::BAD_REQUEST);
+        let created = router
+            .clone()
+            .oneshot(issue(vec!["v2:read"]))
+            .await
+            .unwrap();
+        let body = body_json(created).await;
+        let token = body["data"]["token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{body}"));
+        let id = body["data"]["id"].as_i64().unwrap();
+        let albums = || v2_request("GET", "/api/v2/me/albums", token, "");
+        let res = router.clone().oneshot(albums()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["cache-control"], "private, no-store");
+        s.repo.revoke_api_token(id, user.id).await.unwrap();
+        let res = router.oneshot(albums()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn legacy_guest_never_receives_a_private_api_upload() {
+        let (s, _dir) = test_state().await;
+        let admin = add_user(&s, "issuer@example.com", "8740", true).await;
+        let guest = s.ensure_guest_user().await.unwrap();
+        v2_token(&s, &admin, "owner-test", &["v2:upload", "v2:admin"]).await;
+        let mut req = multipart_upload("/api/v2/me/images", "owner-test", PNG_1X1, "test.png");
+        req.headers_mut().insert("x-pixora-owner", guest.uid.parse().unwrap());
+        assert_eq!(app(s).oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn terms_must_match_the_displayed_version_before_uploading() {
+        let (s, _dir) = test_state().await;
+        let admin = add_user(&s, "terms@example.com", "8741", true).await;
+        let cookie = login_cookie(&s, &admin).await;
+        v2_token(&s, &admin, "terms-upload", &["v2:upload"]).await;
+        let router = app(s.clone());
+        let terms = |version: &str, require_reconsent| pixora_core::terms::TermsInput {
+            version: version.into(), title: "使用条款".into(),
+            body: "一、使用规则\n请尊重图片作者的权利。".into(),
+            summary: None, effective_at: None, require_reconsent, publish: true,
+        };
+        let consent = |id: i64| post_json("/api/v1/terms/consent", Some(&cookie),
+            Some("csrf-8741"), serde_json::json!({"version_id":id}));
+        let upload = || multipart_upload("/api/v2/me/images","terms-upload",PNG_1X1,"terms.png");
+        let old = s.terms_create(admin.id,terms("1.0",false)).await.unwrap();
+        let current = s.terms_create(admin.id,terms("2.0",true)).await.unwrap();
+        assert_eq!(router.clone().oneshot(consent(old.id)).await.unwrap().status(),400);
+        assert_error(&body_json(router.clone().oneshot(upload()).await.unwrap()).await, "TERMS_REQUIRED");
+        assert_eq!(router.clone().oneshot(consent(current.id)).await.unwrap().status(),200);
+        s.terms_create(admin.id,terms("2.1",false)).await.unwrap();
+        for path in ["/api/v1/site","/api/v1/terms"] {
+            let data = body_json(router.clone().oneshot(get(path, Some(&cookie))).await.unwrap()).await;
+            let payload = if path.ends_with("site") { &data["data"]["terms"] } else { &data["data"] };
+            assert_eq!(payload["required"],false);
+        }
+        assert_eq!(router.oneshot(upload()).await.unwrap().status(),200);
+    }
+
+    #[tokio::test]
+    async fn smart_album_and_library_filters() {
+        let (s, _dir) = test_state().await;
+        let user = add_user(&s, "library@example.com", "8713", false).await;
+        let cookie = login_cookie(&s, &user).await;
+        let other = add_user(&s, "other@example.com", "8714", false).await;
+        let other_cookie = login_cookie(&s, &other).await;
+        v2_token(&s, &user, "lib", &["v2:upload"]).await;
+        let router = app(s.clone());
+        let action = |method: &str, path: &str, who: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("cookie", who)
+                .header("x-csrf-token", "csrf-8713")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let path = "/api/v1/smart-albums";
+        let saved = router
+            .clone()
+            .oneshot(post_json(
+                path,
+                Some(&cookie),
+                Some("csrf-8713"),
+                serde_json::json!({"name":"PNG","filters":{"mime":"image/png","favorites":"1"}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK, "{}", body_json(saved).await);
+        for (who, n) in [(&cookie, 1), (&other_cookie, 0)] {
+            let data = body_json(
+                router
+                    .clone()
+                    .oneshot(action("GET", path, who))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(data["data"].as_array().unwrap().len(), n);
+        }
+        let upload = router
+            .clone()
+            .oneshot(multipart_upload(
+                "/api/v2/me/images",
+                "lib",
+                PNG_1X1,
+                "moon.png",
+            ))
+            .await
+            .unwrap();
+        let id = body_json(upload).await["data"]["id"].as_i64().unwrap();
+        let fav = router
+            .clone()
+            .oneshot(action("PUT", &format!("/api/v1/favorites/{id}"), &cookie))
+            .await
+            .unwrap();
+        assert_eq!(fav.status(), StatusCode::OK);
+        for (query, n) in [
+            (
+                "favorites=1&visibility=private&mime=image/png&min_bytes=1",
+                1,
+            ),
+            ("sort=newest", 1),
+            ("max_bytes=1", 0),
+            ("visibility=public", 0),
+            ("mime=image/gif", 0),
+        ] {
+            let data = body_json(
+                router
+                    .clone()
+                    .oneshot(action("GET", &format!("/api/v1/images?{query}"), &cookie))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(data["data"].as_array().unwrap().len(), n, "{query} {data}");
+            if n == 1 { assert_eq!(data["data"][0]["favorite"], true); }
+        }
+        let invalid = router
+            .clone()
+            .oneshot(action(
+                "GET",
+                "/api/v1/images?min_bytes=5&max_bytes=2",
+                &cookie,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let del = router
+            .oneshot(action("DELETE", "/api/v1/smart-albums?name=PNG", &cookie))
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn teams_enforce_invitation_roles_and_independent_storage() {
+        use serde_json::json;
+        let (s, _dir) = test_state().await;
+        let owner = add_user(&s, "owner@example.com", "8730", false).await;
+        let member = add_user(&s, "member@example.com", "8731", false).await;
+        let one = login_cookie(&s, &owner).await;
+        let two = login_cookie(&s, &member).await;
+        v2_token(&s, &member, "team-upload", &["v2:upload"]).await;
+        let router = app(s.clone());
+        let post = |url: &str, first: bool, body| {
+            let (cookie, csrf) = if first {(&one,"csrf-8730")} else {(&two,"csrf-8731")};
+            router.clone().oneshot(post_json(url, Some(cookie), Some(csrf), body))
+        };
+        let read = |url:&str, cookie:&str| router.clone().oneshot(get(url,Some(cookie)));
+        assert_eq!(post("/api/v1/teams",true,json!({"name":"旅行","quota_bytes":1})).await.unwrap().status(),403);
+        s.repo.db().execute("UPDATE users SET team_slots=1,team_budget=4096 WHERE id=?",pixora_repo::Args::new().int(owner.id)).await.unwrap();
+        let created = body_json(post("/api/v1/teams",true,json!({"name":"旅行","quota_bytes":1})).await.unwrap()).await;
+        let url = format!("/api/v1/teams/{}",created["data"]["id"].as_str().unwrap());
+        let act = |who, body| post(&url,who,body);
+        let invite = json!({"action":"invite","uid":member.uid,"email":member.email,"role":"viewer"});
+        assert_eq!(act(true,invite).await.unwrap().status(),200);
+        assert_eq!(read(&url,&two).await.unwrap().status(),403);
+        assert_eq!(act(false,json!({"action":"accept"})).await.unwrap().status(),200);
+        let upload = router.clone().oneshot(multipart_upload("/api/v2/me/images","team-upload",PNG_1X1,"test.png")).await.unwrap();
+        let image = body_json(upload).await["data"]["id"].as_i64().unwrap();
+        let add = json!({"action":"add","ids":[image]});
+        assert_eq!(act(false,add.clone()).await.unwrap().status(),403);
+        assert_eq!(act(true,add.clone()).await.unwrap().status(),404);
+        let role = |role:&str| json!({"action":"role","user_id":member.id,"role":role});
+        assert_eq!(act(true,role("admin")).await.unwrap().status(),200);
+        assert_eq!(act(false,role("owner")).await.unwrap().status(),403);
+        assert_eq!(act(true,role("editor")).await.unwrap().status(),200);
+        assert_eq!(act(false,add.clone()).await.unwrap().status(),413);
+        let view = body_json(read(&url,&one).await.unwrap()).await;
+        assert_eq!(view["data"]["total"],0);
+        let settings = json!({"action":"settings","name":"旅行","quota_bytes":4096});
+        assert_eq!(act(true,settings).await.unwrap().status(),200);
+        for n in [1,0] {
+            let response = body_json(act(false,add.clone()).await.unwrap()).await;
+            assert_eq!(response["data"]["added"],n,"{response}");
+        }
+        let view = body_json(read(&url,&one).await.unwrap()).await;
+        let blob = view["data"]["images"][0]["id"].as_i64().unwrap();
+        let content = format!("{url}/images/{blob}");
+        assert_eq!(read(&content,&two).await.unwrap().status(),200);
+        let kick = json!({"action":"remove","user_id":member.id});
+        assert_eq!(act(true,kick).await.unwrap().status(),200);
+        assert_eq!(read(&content,&two).await.unwrap().status(),403);
+        assert_eq!(read(&content,&one).await.unwrap().status(),403);
+        assert_eq!(body_json(read(&url,&one).await.unwrap()).await["data"]["total"],0);
+        let purged = s.repo.delete_user(member.id).await.unwrap();
+        s.reclaim_purged(purged).await;
+        s.repo.recompute_blob_ref_counts().await.unwrap();
+        s.repo.reconcile_all_used_bytes().await.unwrap();
+        assert_eq!(s.repo.recompute_used_bytes(owner.id).await.unwrap(),0);
+        assert_eq!(s.repo.find_blob_by_id(blob).await.unwrap().unwrap().ref_count,1);
+        s.repo.db().execute("UPDATE team_images SET purge_at=1 WHERE blob_id=?",pixora_repo::Args::new().int(blob)).await.unwrap();
+        super::teams::expire(&s).await.unwrap();
+        assert_eq!(s.repo.find_blob_by_id(blob).await.unwrap().unwrap().ref_count,0);
+        assert_eq!(s.repo.find_user_by_id(owner.id).await.unwrap().unwrap().used_bytes,0);
+        assert_eq!(act(true,json!({"action":"dissolve"})).await.unwrap().status(),200);
+    }
+
+    #[tokio::test]
+    async fn server_recovery_rotates_credentials_only_for_installer(){
+        let (s,_dir)=test_state().await;
+        let user=add_user(&s,"site@example.com","8999",true).await;
+        s.settings.set(pixora_core::settings::keys::INSTALL_ADMIN_UID,&user.uid).await.unwrap();
+        let cookie=login_cookie(&s,&user).await;
+        v2_token(&s,&user,"before",&["v2:read"]).await;
+        assert!(crate::reset_install_account(&s,"8998").await.is_err());
+        let password=crate::reset_install_account(&s,&user.uid).await.unwrap();
+        let after=s.repo.find_user_by_id(user.id).await.unwrap().unwrap();
+        assert!(after.must_change_password&&after.is_admin());
+        assert!(s.verify_password(&password,&after.password_hash).await.unwrap());
+        assert!(s.authenticate_token("before").await.is_err());
+        assert_eq!(app(s).oneshot(get("/api/v1/me",Some(&cookie))).await.unwrap().status(),401);
+    }
+
+    #[tokio::test]
+    async fn close_account_requires_password_and_protects_admin(){
+        let (s,_dir)=test_state().await;
+        let admin=add_user(&s,"site@example.com","8891",true).await;
+        let user=add_user(&s,"member@example.com","8892",false).await;
+        s.repo.update_user_password(user.id,&s.hash_password("Test.Pass.782").await.unwrap()).await.unwrap();
+        let router=app(s.clone());
+        let one=login_cookie(&s,&admin).await;
+        let two=login_cookie(&s,&user).await;
+        let close=|who:&User,cookie:&str,password:&str|router.clone().oneshot(post_json("/api/v1/account/close",Some(cookie),Some(&format!("csrf-{}",who.uid)),serde_json::json!({"email":who.email,"password":password,"code":""})));
+        assert_eq!(close(&admin,&one,"123").await.unwrap().status(),403);
+        assert_eq!(close(&user,&two,"wrong").await.unwrap().status(),400);
+        assert!(s.repo.find_user_by_id(user.id).await.unwrap().is_some());
+        s.repo.db().execute("UPDATE users SET closure_after=0 WHERE id=?",pixora_repo::Args::new().int(user.id)).await.unwrap();
+        assert_eq!(close(&user,&two,"Test.Pass.782").await.unwrap().status(),200);
+        assert!(s.repo.find_user_by_id(user.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn owner_deletion_closes_team_and_queues_mail(){
+        let (s,_dir)=test_state().await;
+        let admin=add_user(&s,"site@example.com","8991",true).await;
+        let owner=add_user(&s,"owner@example.com","8992",false).await;
+        let member=add_user(&s,"member@example.com","8993",false).await;
+        let db=s.repo.db();
+        let cookie=login_cookie(&s,&owner).await;
+        let router=app(s.clone());
+        db.execute("UPDATE users SET team_slots=1,team_budget=1024 WHERE id=?",pixora_repo::Args::new().int(owner.id)).await.unwrap();
+        let res=router.clone().oneshot(post_json("/api/v1/teams",Some(&cookie),Some("csrf-8992"),serde_json::json!({"name":"星海","quota_bytes":512}))).await.unwrap();
+        let data=body_json(res).await;
+        let team=data["data"]["id"].as_str().unwrap();
+        db.execute("INSERT INTO team_members(team_id,user_id,member_role,pending) VALUES(?,?,'viewer',0)",pixora_repo::Args::new().text(team).int(member.id)).await.unwrap();
+        let admin_cookie=login_cookie(&s,&admin).await;
+        assert_eq!(router.oneshot(get(&format!("/api/v1/teams/{team}"),Some(&admin_cookie))).await.unwrap().status(),200);
+        s.admin_delete_user(&admin,owner.id,Some(&owner.email),None).await.unwrap();
+        assert!(!db.exists("SELECT 1 FROM teams WHERE team_id=?",pixora_repo::Args::new().text(team)).await.unwrap());
+        assert!(db.exists("SELECT 1 FROM mail_outbox WHERE template_name='team_closed' AND to_email=?",pixora_repo::Args::new().text(&member.email)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn concurrent_uploads_respect_group_ceiling() {
+        let (s, _dir) = test_state().await;
+        let admin = add_user(&s, "concurrent-admin@example.com", "8722", true).await;
+        let user = add_user(&s, "concurrent-user@example.com", "8723", false).await;
+        v2_token(&s, &user, "concurrent", &["v2:upload"]).await;
+        let router = app(s.clone());
+        let upload = || router.clone().oneshot(multipart_upload(
+            "/api/v2/me/images", "concurrent", PNG_1X1, "test.png",
+        ));
+        // Pre-create the blob so the only contended resource is the last upload allowance.
+        assert_eq!(upload().await.unwrap().status(), 200);
+        let cap = (2 * PNG_1X1.len()) as i64;
+        let policy = pixora_core::groups::Policy {
+            name: "限额".into(),
+            quota_cap: cap,
+            allow_upload: true,
+            allow_token: true,
+            allow_share: true,
+        };
+        let id = s.save_group(admin.id, None, policy).await.unwrap();
+        s.assign_group(admin.id, user.id, Some(id)).await.unwrap();
+        let (left, right) = tokio::join!(upload(), upload());
+        let mut codes = [left.unwrap().status().as_u16(), right.unwrap().status().as_u16()];
+        codes.sort();
+        assert_eq!(codes, [200, 413]);
+        let after = s.repo.find_user_summary(user.id).await.unwrap().unwrap();
+        assert_eq!((after.used_bytes, after.image_count), (cap, 2));
+    }
+
+    #[tokio::test]
+    async fn group_limits_follow_existing_sessions_and_tokens() {
+        use pixora_core::groups::Policy;
+        let (s, _dir) = test_state().await;
+        let admin = add_user(&s, "group-admin@example.com", "8720", true).await;
+        let user = add_user(&s, "group-user@example.com", "8721", false).await;
+        let cookie = login_cookie(&s, &user).await;
+        v2_token(&s, &user, "group-token", &["v2:upload"]).await;
+        let router = app(s.clone());
+        let policy = |upload, token| Policy {
+            name: "观测者".into(),
+            quota_cap: 1,
+            allow_upload: upload,
+            allow_token: token,
+            allow_share: false,
+        };
+        let id = s.save_group(admin.id, None, policy(false, false)).await.unwrap();
+        assert!(s.assign_group(admin.id, admin.id, Some(id)).await.is_err());
+        s.assign_group(admin.id, user.id, Some(id)).await.unwrap();
+        assert!(s.delete_group(admin.id, id).await.is_err());
+        assert!(s.authenticate_token("group-token").await.is_err());
+        let request = |url: &str| router.clone().oneshot(get(url, Some(&cookie)));
+        assert_eq!(request("/api/v1/admin/groups").await.unwrap().status(), 403);
+        let me = body_json(request("/api/v1/me").await.unwrap()).await;
+        assert_eq!(me["data"]["user"]["quota_bytes"], 1, "{me}");
+        for (url, payload) in [
+            ("/api/v1/shares", serde_json::json!({"title":"分享","ids":[1],"hours":1,"protected":false})),
+            ("/api/v1/me/tokens", serde_json::json!({"name":"令牌","scopes":["read"]})),
+        ] {
+            let res = router.clone().oneshot(post_json(url, Some(&cookie), Some("csrf-8721"), payload)).await.unwrap();
+            assert_eq!(res.status(), 403);
+        }
+        let upload = || router.clone().oneshot(multipart_upload(
+            "/api/v2/me/images", "group-token", PNG_1X1, "group.png",
+        ));
+        s.save_group(admin.id, Some(id), policy(false, true)).await.unwrap();
+        assert!(s.authenticate_token("group-token").await.is_ok());
+        assert_eq!(upload().await.unwrap().status(), 403);
+        s.save_group(admin.id, Some(id), policy(true, true)).await.unwrap();
+        assert_eq!(upload().await.unwrap().status(), 413);
+        s.assign_group(admin.id, user.id, None).await.unwrap();
+        assert_eq!(upload().await.unwrap().status(), 200);
+        let me = body_json(request("/api/v1/me").await.unwrap()).await;
+        assert_eq!(me["data"]["user"]["quota_bytes"], user.quota_bytes);
+        s.delete_group(admin.id, id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_share_pin_checks_owner_format_content_and_visit_budget() {
+        let (s, _dir) = state_with_key(Some(pixora_crypto::MasterKey::generate().unwrap())).await;
+        let user = add_user(&s, "custom@example.com", "8750", false).await;
+        let other = add_user(&s, "other@example.com", "8751", false).await;
+        let cookie = login_cookie(&s, &user).await;
+        let other_cookie = login_cookie(&s, &other).await;
+        v2_token(&s, &user, "custom", &["v2:upload"]).await;
+        let router = app(s.clone());
+        let response = router.clone().oneshot(multipart_upload(
+            "/api/v2/me/images", "custom", PNG_1X1, "pin.png",
+        )).await.unwrap();
+        let id = body_json(response).await["data"]["id"].as_i64().unwrap();
+        let album = s.repo.find_image(id).await.unwrap().unwrap().album_id.unwrap();
+        let create = |protected: bool, pin: &str| post_json(
+            "/api/v1/shares", Some(&cookie), Some("csrf-8750"),
+            serde_json::json!({"title":"custom","album_id":album,"hours":24,
+                "max_views":1,"protected":protected,"pin":pin}),
+        );
+        for pin in ["", "123", "abc:", "ab c", "四个汉字", "12345678901234567"] {
+            assert_eq!(router.clone().oneshot(create(true,pin)).await.unwrap().status(), 400);
+        }
+        assert_eq!(router.clone().oneshot(create(false,"1234")).await.unwrap().status(), 400);
+        let response = router.clone().oneshot(create(true, "00Aa")).await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        let data = body_json(response).await;
+        assert_eq!(data["data"]["pin"], "00Aa");
+        let secret = data["data"]["secret"].as_str().unwrap();
+        let res = router.clone().oneshot(get("/api/v1/shares", Some(&cookie))).await.unwrap();
+        let list = body_json(res).await;
+        let share = &list["data"][0];
+        assert!(share.get("pin").is_none() && share.get("access_hash").is_none());
+        let reveal = format!("/api/v1/shares/{}/reveal", share["code"].as_str().unwrap());
+        let view = |session,csrf| post_json(&reveal,Some(session),Some(csrf),serde_json::json!({}));
+        let pin = router.clone().oneshot(view(&cookie,"csrf-8750")).await.unwrap();
+        assert_eq!(pin.headers()["cache-control"],"private, no-store");
+        assert_eq!(body_json(pin).await["data"]["pin"],"00Aa");
+        assert_eq!(router.clone().oneshot(view(&other_cookie,"csrf-8751")).await.unwrap().status(),404);
+        assert_eq!(router.clone().oneshot(view(&cookie,"invalid")).await.unwrap().status(),403);
+        let stored:String=sqlx::query_scalar("SELECT pin_cipher FROM photo_shares WHERE code=?")
+            .bind(share["code"].as_str().unwrap()).fetch_one(s.repo.db().pool()).await.unwrap();
+        assert_ne!(stored,"00Aa");
+        assert!(!list.to_string().contains(&stored));
+        let path = format!("/api/v1/shares/{}/pin", share["code"].as_str().unwrap());
+        let reset = post_json(&path, Some(&other_cookie), Some("csrf-8751"),
+            serde_json::json!({"protected":true,"pin":"Mine"}));
+        assert_eq!(router.clone().oneshot(reset).await.unwrap().status(), 404);
+        let inspect = || Request::builder().method("HEAD").uri("/api/v1/shared")
+            .header("x-pixora-share", secret).body(Body::empty()).unwrap();
+        for _ in 0..2 {
+            let check=router.clone().oneshot(inspect()).await.unwrap();
+            assert_eq!(check.status(),204);
+            assert_eq!(check.headers()["x-pixora-protected"],"1");
+            assert_eq!(check.headers()["x-pixora-limited"],"1");
+        }
+        let visit = |pin: &str, suffix: &str| Request::builder()
+            .uri(format!("/api/v1/shared{suffix}"))
+            .header("x-pixora-share", format!("{secret}:{pin}"))
+            .body(Body::empty()).unwrap();
+        for suffix in [String::new(),format!("/{id}")] {
+            assert_eq!(router.clone().oneshot(visit("00aa",&suffix)).await.unwrap().status(),404);
+        }
+        let res = router.clone().oneshot(visit("00Aa","")).await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(router.clone().oneshot(visit("00Aa","")).await.unwrap().status(),404);
+        assert_eq!(router.clone().oneshot(inspect()).await.unwrap().status(),404);
+        let mut limited = false;
+        for _ in 0..18 {
+            if router.clone().oneshot(visit("abcd","")).await.unwrap().status()==429 {
+                limited = true;
+                break;
+            }
+        }
+        assert!(limited);
+        assert_eq!(router.oneshot(visit("abcd",&format!("/{id}"))).await.unwrap().status(),429);
+    }
+
+    #[tokio::test]
+    async fn avatar_pool_requires_public_album_and_image() {
+        let (s, _dir) = test_state().await;
+        let user = add_user(&s, "avatars@example.com", "8752", false).await;
+        v2_token(&s, &user, "avatars", &["v2:upload"]).await;
+        let router = app(s.clone());
+        let response = router.clone().oneshot(multipart_upload(
+            "/api/v2/me/images", "avatars", PNG_1X1, "test.png",
+        )).await.unwrap();
+        let id = body_json(response).await["data"]["id"].as_i64().unwrap();
+        let album = s.repo.find_image(id).await.unwrap().unwrap().album_id.unwrap();
+        let urls = || super::public::avatar_album_urls(&s, album);
+        s.repo.db().execute("UPDATE albums SET visibility='public' WHERE id=?",pixora_repo::Args::new().int(album)).await.unwrap();
+        assert!(urls().await.unwrap().is_empty());
+        s.repo.db().execute("UPDATE images SET visibility='public' WHERE id=?",pixora_repo::Args::new().int(id)).await.unwrap();
+        assert_eq!(urls().await.unwrap().len(),1);
+        s.repo.db().execute("UPDATE albums SET visibility='private' WHERE id=?",pixora_repo::Args::new().int(album)).await.unwrap();
+        assert!(urls().await.unwrap().is_empty());
+        assert_eq!(router.oneshot(get(&format!("/api/v1/admin/settings/avatars/{album}"),Some(&login_cookie(&s,&user).await))).await.unwrap().status(),403);
+    }
+
+    #[tokio::test]
+    async fn album_share_last_visit_is_atomic() {
+        let (s, _dir) = test_state().await;
+        let user = add_user(&s, "limit@example.com", "8715", false).await;
+        let cookie = login_cookie(&s, &user).await;
+        v2_token(&s, &user, "limit", &["v2:upload"]).await;
+        let router = app(s.clone());
+        let upload = router
+            .clone()
+            .oneshot(multipart_upload(
+                "/api/v2/me/images",
+                "limit",
+                PNG_1X1,
+                "moon.png",
+            ))
+            .await
+            .unwrap();
+        let id = body_json(upload).await["data"]["id"].as_i64().unwrap();
+        let album = s
+            .repo
+            .find_image(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .album_id
+            .unwrap();
+        let created=router.clone().oneshot(post_json("/api/v1/shares",Some(&cookie),Some("csrf-8715"),
+            serde_json::json!({"title":"limit","album_id":album,"max_views":1,"hours":1,"protected":false}))).await.unwrap();
+        let data = body_json(created).await;
+        let secret = data["data"]["secret"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{data}"));
+        let visit = |path: &str, ticket: &str| {
+            Request::builder()
+                .uri(path)
+                .header("x-pixora-share", format!("{secret}:"))
+                .header("x-pixora-visit", ticket)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let path = "/api/v1/shared";
+        let (a, b) = tokio::join!(
+            router.clone().oneshot(visit(path, "")),
+            router.clone().oneshot(visit(path, ""))
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (granted, rejected) = if a.status() == StatusCode::OK {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert_eq!(
+            granted.status(),
+            StatusCode::OK,
+            "{}",
+            body_json(granted).await
+        );
+        assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
+        let result = body_json(granted).await;
+        assert_eq!(result["data"]["ids"][0], id);
+        let ticket = result["data"]["ticket"].as_str().unwrap();
+        for (key, status) in [("", StatusCode::NOT_FOUND), (ticket, StatusCode::OK)] {
+            let res = router
+                .clone()
+                .oneshot(visit(&format!("{path}/{id}"), key))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), status);
+        }
+        s.repo
+            .db()
+            .execute(
+                "UPDATE images SET album_id=NULL WHERE id=?",
+                pixora_repo::Args::new().int(id),
+            )
+            .await
+            .unwrap();
+        let moved = router
+            .oneshot(visit(&format!("{path}/{id}"), ticket))
+            .await
+            .unwrap();
+        assert_eq!(moved.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn share_access_rechecks_owner_and_revocation() {
+        let (s, _dir) = test_state().await;
+        let user = add_user(&s, "sharing@example.com", "8711", false).await;
+        let cookie = login_cookie(&s, &user).await;
+        v2_token(&s, &user, "upload", &["v2:upload"]).await;
+        let router = app(s.clone());
+        let uploaded = router
+            .clone()
+            .oneshot(multipart_upload(
+                "/api/v2/me/images",
+                "upload",
+                PNG_1X1,
+                "share.png",
+            ))
+            .await
+            .unwrap();
+        let image = body_json(uploaded).await;
+        let id = image["data"]["id"].as_i64().unwrap();
+        let action = |method: &str, path: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("cookie", &cookie)
+                .header("x-csrf-token", "csrf-8711")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let fav = format!("/api/v1/favorites/{id}");
+        for method in ["PUT", "PUT", "DELETE"] {
+            let r = router.clone().oneshot(action(method, &fav)).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{}", body_json(r).await);
+        }
+        let created = router
+            .clone()
+            .oneshot(post_json(
+                "/api/v1/shares",
+                Some(&cookie),
+                Some("csrf-8711"),
+                serde_json::json!({"title":"album","ids":[id],"hours":1,"protected":true}),
+            ))
+            .await
+            .unwrap();
+        let body = body_json(created).await;
+        let secret = body["data"]["secret"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{body}"));
+        let pin = body["data"]["pin"].as_str().unwrap();
+        let access = |id: i64, pin: &str| {
+            Request::builder()
+                .uri(format!("/api/v1/shared/{id}"))
+                .header("x-pixora-share", format!("{secret}:{pin}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(access(id, "wrong"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(access(id + 1, pin))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let content = router.clone().oneshot(access(id, pin)).await.unwrap();
+        assert_eq!(content.status(), StatusCode::OK);
+        assert_eq!(content.headers()["cache-control"], "private, no-store");
+        assert_eq!(
+            content.into_body().collect().await.unwrap().to_bytes(),
+            PNG_1X1
+        );
+        assert_eq!(
+            s.traffic.snapshot().iter().map(|b| b.share).sum::<u64>(),
+            PNG_1X1.len() as u64
+        );
+        let denied = router
+            .clone()
+            .oneshot(action("GET", "/api/v1/admin/traffic"))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let revoked = router
+            .clone()
+            .oneshot(action(
+                "DELETE",
+                &format!(
+                    "/api/v1/shares/{}",
+                    pixora_crypto::token::token_hash(secret)
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::OK);
+        assert_eq!(
+            router.oneshot(access(id, pin)).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    async fn v2_token(state: &Arc<AppState>, user: &User, token: &str, scopes: &[&str]) {
+        state
+            .repo
+            .create_api_token(&NewApiToken {
+                user_id: user.id,
+                name: token.into(),
+                token_hash: pixora_crypto::token::token_hash(token),
+                display: "test".into(),
+                scopes: scopes.iter().map(|s| s.to_string()).collect(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    fn v2_request(method: &str, path: &str, token: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn v2_public_and_private_are_isolated() {
+        let (s, _dir) = test_state().await;
+        let owner = add_user(&s, "photo@example.com", "8612", false).await;
+        let other = add_user(&s, "other@example.com", "8613", true).await;
+        v2_token(&s, &owner, "upload-only", &["v2:upload"]).await;
+        v2_token(&s, &owner, "client", v2::SCOPES).await;
+        v2_token(&s, &other, "other", v2::SCOPES).await;
+        v2_token(&s, &owner, "legacy", &["read", "write"]).await;
+        let router = app(s.clone());
+        let uri = "/api/v2/me/images";
+        let public = "/api/v2/public/images";
+        v2_token(&s,&other,"limited",&["v2:read"]).await;
+        for (token,status) in [("client",403),("limited",403),("other",200)]{
+            let mut req=v2_request("GET","/api/v2/me/albums",token,"");
+            req.headers_mut().insert("x-pixora-owner",owner.uid.parse().unwrap());
+            let res=router.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status().as_u16(),status);
+        }
+        let denied = router
+            .clone()
+            .oneshot(multipart_form(
+                uri,
+                MultipartAuth::Token("upload-only"),
+                PNG_1X1,
+                "private.png",
+                &[("visibility", "public")],
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        for (req, expected) in [
+            (get(uri, None), 401),
+            (get(uri, Some(&login_cookie(&s, &owner).await)), 401),
+            (v2_request("GET", uri, "legacy", ""), 403),
+            (v2_request("GET", uri, "upload-only", ""), 403),
+            (v2_request("GET", "/api/v1/images", "client", ""), 403),
+            (v2_request("GET","/api/v1/me","legacy",""),403),
+            (v2_request("POST", public, "client", "{}"), 405),
+            (get("/api/v2/public/images?limit=51", None), 400),
+        ] {
+            let res = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status().as_u16(), expected);
+        }
+        let res = router
+            .clone()
+            .oneshot(multipart_upload(uri, "upload-only", PNG_1X1, "pixel.png"))
+            .await
+            .unwrap();
+        let body = body_json(res).await;
+        let id = body["data"]["id"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("{body}"));
+        let private_item = format!("{uri}/{id}");
+        let public_item = format!("{public}/{id}");
+        for (method, path, token, data, expected) in [
+            ("GET", public_item.as_str(), "client", "", 404),
+            ("GET", &private_item, "client", "", 200),
+            ("GET", &private_item, "other", "", 404),
+            (
+                "PATCH",
+                &private_item,
+                "client",
+                r#"{"visibility":"public"}"#,
+                422,
+            ),
+            (
+                "PATCH",
+                &format!("{private_item}/visibility"),
+                "upload-only",
+                r#"{"visibility":"public"}"#,
+                403,
+            ),
+            (
+                "PATCH",
+                &format!("{private_item}/visibility"),
+                "client",
+                r#"{"visibility":"public"}"#,
+                200,
+            ),
+            ("GET", &private_item, "other", "", 404),
+            ("GET", &public_item, "client", "", 200),
+            ("GET", "/api/v2/public/random", "client", "", 200),
+            ("GET", "/api/v2/public/tags", "client", "", 200),
+            ("DELETE", &private_item, "other", "", 404),
+            ("DELETE", &private_item, "client", "", 200),
+            ("GET", &public_item, "client", "", 404),
+            (
+                "POST",
+                "/api/v2/me/trash/restore",
+                "client",
+                &format!(r#"{{"ids":[{id}]}}"#),
+                200,
+            ),
+        ] {
+            let res = router
+                .clone()
+                .oneshot(v2_request(method, path, token, data))
+                .await
+                .unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            assert_eq!(status.as_u16(), expected, "{method} {path} {token} {text}");
+            if path.starts_with("/api/v2/public/") {
+                for key in ["owner_uid", "original_name", "owner_id", "pixel.png"] {
+                    assert!(!text.contains(key));
+                }
+            }
+        }
+        s.settings
+            .set(pixora_core::settings::keys::PLAZA_ALBUM_IDS, "99999")
+            .await
+            .unwrap();
+        for path in [&public_item[..], "/api/v2/public/random"] {
+            let res = router.clone().oneshot(get(path, None)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+        s.settings
+            .set(pixora_core::settings::keys::PLAZA_PUBLIC, "false")
+            .await
+            .unwrap();
+        for path in [
+            public,
+            &public_item,
+            "/api/v2/public/random",
+            "/api/v2/public/tags",
+        ] {
+            let res = router.clone().oneshot(get(path, None)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
+    async fn image_reports_are_session_only_and_reviewed_once() {
+        let (s, _dir) = test_state().await;
+        let uploader = add_user(&s, "artist@example.com", "8851", false).await;
+        let viewer = add_user(&s, "viewer@example.com", "8852", false).await;
+        let admin = add_user(&s, "review@example.com", "8853", true).await;
+        let cookie = login_cookie(&s, &viewer).await;
+        let staff = login_cookie(&s, &admin).await;
+        v2_token(&s, &uploader, "art", v2::SCOPES).await;
+        let router = app(s.clone());
+        let upload = router
+            .clone()
+            .oneshot(multipart_upload(
+                "/api/v2/me/images",
+                "art",
+                PNG_1X1,
+                "art.png",
+            ))
+            .await
+            .unwrap();
+        let id = body_json(upload).await["data"]["id"].as_i64().unwrap();
+        let creator=login_cookie(&s,&uploader).await;
+        let share=||post_json("/api/v1/shares",Some(&creator),Some("csrf-8851"),serde_json::json!({"title":"public","ids":[id],"hours":0,"protected":false}));
+        let created=body_json(router.clone().oneshot(share()).await.unwrap()).await;
+        let link=created["data"]["secret"].as_str().unwrap();
+        let download=||Request::builder().uri(format!("/api/v1/shared/{id}")).header("x-pixora-share",format!("{link}:")).body(Body::empty()).unwrap();
+        assert_eq!(router.clone().oneshot(download()).await.unwrap().status(),200);
+        let path = "/api/v1/reports";
+        let inbox = "/api/v1/admin/reports";
+        let submit = || {
+            post_json(
+                path,
+                Some(&cookie),
+                Some("csrf-8852"),
+                serde_json::json!({"image_id":id,"reason":"privacy","detail":"review this"}),
+            )
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(get(path, None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            router.clone().oneshot(submit()).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let publish = v2_request(
+            "PATCH",
+            &format!("/api/v2/me/images/{id}/visibility"),
+            "art",
+            r#"{"visibility":"public"}"#,
+        );
+        assert_eq!(
+            router.clone().oneshot(publish).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let reply = router.clone().oneshot(submit()).await.unwrap();
+        let data = body_json(reply).await;
+        let key = data["data"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{data}"));
+        assert_eq!(
+            router.clone().oneshot(submit()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(get(inbox, Some(&cookie)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let queue = body_json(
+            router
+                .clone()
+                .oneshot(get(inbox, Some(&staff)))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(queue["data"]["items"][0]["url"].is_string(), "{queue}");
+        let decide = || {
+            post_json(
+                &format!("{inbox}/{key}"),
+                Some(&staff),
+                Some("csrf-8853"),
+                serde_json::json!({"action":"takedown","reply":"handled"}),
+            )
+        };
+        let (a, b) = tokio::join!(
+            router.clone().oneshot(decide()),
+            router.clone().oneshot(decide())
+        );
+        let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+        statuses.sort();
+        assert_eq!(statuses, [200, 409]);
+        let image = s.repo.find_image(id).await.unwrap().unwrap();
+        assert_eq!(image.visibility, "private");
+        assert_eq!(router.clone().oneshot(download()).await.unwrap().status(),404);
+        assert_eq!(router.clone().oneshot(share()).await.unwrap().status(),403);
+        let publish=v2_request("PATCH",&format!("/api/v2/me/images/{id}/visibility"),"art",r#"{"visibility":"public"}"#);
+        assert_eq!(router.clone().oneshot(publish).await.unwrap().status(),403);
+        assert!(s.repo.db().exists("SELECT 1 FROM images WHERE id=? AND taken_down=1",pixora_repo::Args::new().int(image.id)).await.unwrap());
+        assert!(image.deleted_at.is_none());
+        let outcome = body_json(router.oneshot(get(path, Some(&cookie))).await.unwrap()).await;
+        let item = &outcome["data"]["items"][0];
+        assert_eq!(item["reply"], "handled");
+        assert!(item.get("url").is_none());
+    }
+
+    #[tokio::test]
+    async fn nested_albums_scope_depth_and_deletion() {
+        let (s, _dir) = test_state().await;
+        let user = add_user(&s, "tree@example.com", "8630", false).await;
+        let other = add_user(&s, "foreign@example.com", "8631", false).await;
+        v2_token(&s, &user, "tree", v2::SCOPES).await;
+        v2_token(&s, &other, "foreign", v2::SCOPES).await;
+        let router = app(s.clone());
+        let path = "/api/v2/me/albums";
+        let mut ids = vec![];
+        let mut parent: Option<i64> = None;
+        for level in 1..=9 {
+            let payload =
+                serde_json::json!({"name":format!("Folder{level}"),"parent_id":parent}).to_string();
+            let reply = router
+                .clone()
+                .oneshot(v2_request("POST", path, "tree", &payload))
+                .await
+                .unwrap();
+            if level == 9 {
+                assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+                break;
+            }
+            let data = body_json(reply).await;
+            assert_eq!(data["data"]["parent_id"].as_i64(), parent, "{data}");
+            let id = data["data"]["id"]
+                .as_i64()
+                .unwrap_or_else(|| panic!("{data}"));
+            ids.push(id);
+            parent = Some(id);
+        }
+        for (token, child, dest, status) in [
+            ("tree", ids[0], ids[1], 400),
+            ("foreign", ids[1], 0, 400),
+            ("tree", ids[1], 0, 200),
+            ("tree", ids[1], ids[0], 200),
+        ] {
+            let request = v2_request(
+                "PATCH",
+                &format!("{path}/{child}/parent"),
+                token,
+                &serde_json::json!({"parent_id":dest}).to_string(),
+            );
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status().as_u16(),
+                status,
+                "{}",
+                body_json(response).await
+            );
+        }
+        let res = router
+            .oneshot(v2_request(
+                "DELETE",
+                &format!("{path}/{}", ids[0]),
+                "tree",
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            s.repo
+                .find_album_by_id(ids[1])
+                .await
+                .unwrap()
+                .unwrap()
+                .parent_id,
+            None
+        );
+        assert_eq!(
+            s.repo
+                .find_album_by_id(ids[2])
+                .await
+                .unwrap()
+                .unwrap()
+                .parent_id,
+            Some(ids[1])
+        );
+    }
+
+    #[tokio::test]
+    async fn recycling_is_scoped_cancellable_and_one_shot() {
+        let (s, _dir) = test_state().await;
+        let user = add_user(&s, "clock@example.com", "8632", false).await;
+        let other = add_user(&s, "clock2@example.com", "8633", false).await;
+        v2_token(&s, &user, "clock", v2::SCOPES).await;
+        v2_token(&s, &user, "read_clock", &["v2:read"]).await;
+        let router = app(s.clone());
+        let upload = router
+            .clone()
+            .oneshot(multipart_upload(
+                "/api/v2/me/images",
+                "clock",
+                PNG_1X1,
+                "temp.png",
+            ))
+            .await
+            .unwrap();
+        let id = body_json(upload).await["data"]["id"].as_i64().unwrap();
+        let path = "/api/v2/me/images/recycling";
+        let set = |token: &str, hours: i64| {
+            v2_request(
+                "PATCH",
+                path,
+                token,
+                &serde_json::json!({"ids":[id],"hours":hours}).to_string(),
+            )
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(set("read_clock", 1))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(s.schedule_recycling(other.id, &[id], 1).await.is_err());
+        assert!(s
+            .schedule_recycling(user.id, &[id, id + 1], 1)
+            .await
+            .is_err());
+        assert!(s.recycling_list(user.id).await.unwrap().is_empty());
+        for hours in [1, 0, 24] {
+            let response = router.clone().oneshot(set("clock", hours)).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{}",
+                body_json(response).await
+            );
+            assert_eq!(
+                s.recycling_list(user.id).await.unwrap().len(),
+                usize::from(hours > 0)
+            );
+            assert_eq!(s.recycle_due_images().await.unwrap(), 0);
+        }
+        s.repo
+            .db()
+            .execute(
+                "UPDATE images SET recycle_at=1 WHERE id=?",
+                pixora_repo::Args::new().int(id),
+            )
+            .await
+            .unwrap();
+        let (left, right) = tokio::join!(s.recycle_due_images(), s.recycle_due_images());
+        assert_eq!(left.unwrap() + right.unwrap(), 1);
+        assert!(s.recycling_list(user.id).await.unwrap().is_empty());
+        let reply = router
+            .oneshot(v2_request(
+                "POST",
+                "/api/v2/me/trash/restore",
+                "clock",
+                &serde_json::json!({"ids":[id]}).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK, "{}", body_json(reply).await);
+        assert!(s.recycling_list(user.id).await.unwrap().is_empty());
+        assert_eq!(s.recycle_due_images().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn v2_album_management_and_batch_validation() {
+        let (s, _dir) = test_state().await;
+        let owner = add_user(&s, "albums@example.com", "8622", false).await;
+        v2_token(&s, &owner, "client", v2::SCOPES).await;
+        let router = app(s);
+        let albums = "/api/v2/me/albums";
+        let create = router
+            .clone()
+            .oneshot(v2_request("POST", albums, "client", r#"{"name":"Trips"}"#))
+            .await
+            .unwrap();
+        let album = body_json(create).await;
+        let aid = album["data"]["id"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("{album}"));
+        let path = format!("{albums}/{aid}");
+        let res = router
+            .clone()
+            .oneshot(multipart_upload(
+                "/api/v2/me/images",
+                "client",
+                PNG_1X1,
+                "x.png",
+            ))
+            .await
+            .unwrap();
+        let id = body_json(res).await["data"]["id"].as_i64().unwrap();
+        for (ids, expected) in [(vec![id, id], 400), (vec![id, 99999], 404), (vec![id], 200)] {
+            let data = serde_json::json!({"ids":ids,"album_id":aid}).to_string();
+            let res = router
+                .clone()
+                .oneshot(v2_request(
+                    "PATCH",
+                    "/api/v2/me/images/batch",
+                    "client",
+                    &data,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(res.status().as_u16(), expected);
+        }
+        let res = router
+            .oneshot(v2_request("DELETE", &path, "client", ""))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn legacy_guest_setting_cannot_enable_public_uploads() {
         let (state, _dir) = test_state().await;
         state
             .settings
@@ -1775,28 +3081,9 @@ mod tests {
             ))
             .await
             .expect("发请求");
-        assert_eq!(uploaded.status(), StatusCode::OK, "开着游客上传时该收下");
-        let body = body_json(uploaded).await;
-        let id = body["data"]["id"].as_i64().expect("图片 id");
-
-        let row = state
-            .repo
-            .db()
-            .fetch_optional(
-                "SELECT visibility FROM images WHERE id = ?",
-                pixora_repo::Args::new().int(id),
-            )
-            .await
-            .expect("查图片")
-            .expect("图片行");
-        assert_eq!(
-            pixora_repo::model::get_str(&row, "visibility").unwrap(),
-            "public",
-            "访客上传必须落在公开上"
-        );
+        assert_eq!(uploaded.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// 访客预检不能暴露访客库里已有什么：所有哈希一律按 missing 返回。
     #[tokio::test]
     async fn guest_preflight_does_not_reveal_existing_hashes() {
         let (state, _dir) = test_state().await;
@@ -1824,22 +3111,6 @@ mod tests {
             .to_string();
         let guest_cookie = format!("pixora_csrf={csrf}");
 
-        let uploaded = app(state.clone())
-            .oneshot(multipart_form(
-                "/api/v1/upload",
-                MultipartAuth::Session {
-                    cookie: &guest_cookie,
-                    csrf: &csrf,
-                },
-                PNG_1X1,
-                "guest.png",
-                &[],
-                None,
-            ))
-            .await
-            .expect("发请求");
-        assert_eq!(uploaded.status(), StatusCode::OK);
-
         let hash = pixora_crypto::hash::sha256_hex(PNG_1X1);
         let checked = app(state.clone())
             .oneshot(post_json(
@@ -1850,19 +3121,9 @@ mod tests {
             ))
             .await
             .expect("发请求");
-        let body = body_json(checked).await;
-        assert!(
-            body["data"]["exist"].as_array().is_some_and(|items| items.is_empty()),
-            "访客预检不能返回命中的哈希：{body}"
-        );
-        assert_eq!(
-            body["data"]["missing"][0].as_str(),
-            Some(hash.as_str()),
-            "访客预检要把所有哈希都当成缺失"
-        );
+        assert_eq!(checked.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// 访客账号不随「关闭游客上传」消失，也不该被管理员删掉。
     #[tokio::test]
     async fn guest_account_outlives_the_switch_and_cannot_be_deleted() {
         let (state, _dir) = test_state().await;
@@ -2046,6 +3307,7 @@ mod tests {
                 .await
                 .expect("发请求");
             assert_eq!(owner.status(), StatusCode::OK, "本人应当能看私有{label}");
+            assert_eq!(owner.headers()["cache-control"], "private, no-store");
             let admin_response = app(state.clone())
                 .oneshot(get(path, Some(&admin_cookie)))
                 .await
@@ -2100,6 +3362,20 @@ mod tests {
             .expect("发请求");
         assert_eq!(anonymous.status(), StatusCode::OK);
 
+        assert_eq!(anonymous.headers()["cache-control"], "public, no-cache, must-revalidate");
+        let conditional = || {
+            let mut req = get(&url, None);
+            req.headers_mut().insert("if-none-match", anonymous.headers()["etag"].clone());
+            req
+        };
+        let hit = app(state.clone()).oneshot(conditional()).await.unwrap();
+        assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(hit.headers()["cache-control"], anonymous.headers()["cache-control"]);
+        let download = app(state.clone()).oneshot(get(&format!("{url}?download=1"), Some(&other_cookie))).await.unwrap();
+        assert_eq!(download.status(), StatusCode::OK);
+        assert_eq!(download.headers()["cache-control"], "private, no-store");
+        assert!(!download.headers()["content-disposition"].to_str().unwrap().contains("pixel.png"));
+
         // 进回收站（软删）
         let deleted = app(state.clone())
             .oneshot(post_json(
@@ -2112,6 +3388,8 @@ mod tests {
             .expect("发请求");
         assert_eq!(deleted.status(), StatusCode::OK);
         assert_eq!(body_json(deleted).await["data"]["affected"], 1);
+        let after = app(state.clone()).oneshot(conditional()).await.unwrap();
+        assert_eq!(after.status(), StatusCode::NOT_FOUND);
 
         for (label, path) in [("原图", &url), ("缩略图", &thumb_url)] {
             let owner = app(state.clone())
@@ -2323,7 +3601,10 @@ mod tests {
         let body = body_json(listed).await;
         assert_eq!(body["meta"]["total"], 0, "删除后目标空间应为空：{body}");
         assert!(
-            body["data"].as_array().map(|items| items.is_empty()).unwrap_or(false),
+            body["data"]
+                .as_array()
+                .map(|items| items.is_empty())
+                .unwrap_or(false),
             "列表里不应再有这张图（id={image_id}）：{body}"
         );
 

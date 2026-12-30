@@ -1,3 +1,4 @@
+import { groupControls } from "./admin-groups";
 /**
  * 用户管理（管理后台）
  *
@@ -65,6 +66,17 @@ export async function render(ctx: PageContext): Promise<void> {
     page: Math.max(1, Number(ctx.query.get("page") ?? "1") || 1),
   };
   /** 已勾选的用户 id（按筛选变化清空，避免批量操作打到看不见的行上） */
+  const directory=ctx.path==="/admin/images";
+  const nearQuota=ctx.query.get("usage")==="near_quota"&&!directory;
+  if(ctx.path==="/admin/groups"){
+    const groups=groupControls("",()=>groups.load(),()=>{
+      navigate("/admin/users?group_id="+encodeURIComponent(groups.current()));
+    },parseQuota);
+    groups.panel.setAttribute("open","");
+    ctx.outlet.append(h("div.pad",null,pageHead("用户组与权限","选择用户组名称查看成员。在用户管理中勾选账号，可批量调整所属组。"),groups.panel));
+    await groups.load();
+    return;
+  }
   const selected = new Set<number>();
   let rows: AdminUserRow[] = [];
   let meta: ApiMeta = { page: filters.page, per_page: PER_PAGE, total: 0, total_pages: 1 };
@@ -75,8 +87,8 @@ export async function render(ctx: PageContext): Promise<void> {
     h(
       "div.flexline",
       { style: { justifyContent: "space-between", alignItems: "flex-start" } },
-      pageHead("用户管理", "配额度、改邮箱密码、暂停或封禁违规账号，以及进入某个用户的相册视图。"),
-      h("button.btn.pri", {
+      directory?pageHead("全站图片","按邮箱或 UID 查找用户，进入对应图库查看和管理图片。"):pageHead("用户管理",nearQuota?"已用空间达到个人或所在组配额的 90%。组上限较低时，请调整用户组。":"直接调整配额，勾选多名用户可批量修改权限与状态。"),
+      directory?null:h("button.btn.pri", {
         type: "button",
         text: "新建用户",
         on: { click: () => openCreateUserDialog() },
@@ -91,10 +103,12 @@ export async function render(ctx: PageContext): Promise<void> {
 
   const search = textInput({ placeholder: "搜索邮箱或 UID…" });
   search.value = filters.query;
+  search.setAttribute("aria-label","搜索邮箱或 UID");
   search.style.maxWidth = "240px";
   search.addEventListener(
     "input",
     debounce(() => {
+      if (ctx.signal.aborted || search.value.trim() === filters.query) return;
       filters.query = search.value.trim();
       filters.page = 1;
       resetSelection();
@@ -111,6 +125,7 @@ export async function render(ctx: PageContext): Promise<void> {
     ],
     filters.role,
   );
+  roleSelect.setAttribute("aria-label","按角色筛选");
   roleSelect.style.maxWidth = "130px";
   roleSelect.addEventListener("change", () => {
     filters.role = roleSelect.value;
@@ -130,6 +145,7 @@ export async function render(ctx: PageContext): Promise<void> {
     ],
     filters.status,
   );
+  statusSelect.setAttribute("aria-label","按状态筛选");
   statusSelect.style.maxWidth = "130px";
   statusSelect.addEventListener("change", () => {
     filters.status = statusSelect.value;
@@ -139,19 +155,35 @@ export async function render(ctx: PageContext): Promise<void> {
     void loadUsers();
   });
 
+  const groups = groupControls(ctx.query.get("group_id") ?? "", async () => {
+    resetSelection();
+    await loadAll();
+    syncUrl();
+  }, () => {
+    filters.page = 1;
+    resetSelection();
+    syncUrl();
+    void loadUsers();
+  }, parseQuota);
+  const groupButton = h("button.btn.sm", {type:"button",text:"调整用户组",on:{click:()=>groups.assign(selectedRows())}});
   const quotaButton = h("button.btn.sm", { type: "button", text: "批量设配额", disabled: true });
   const suspendButton = h("button.btn.sm", { type: "button", text: "批量暂停", disabled: true });
   const clearButton = h("button.btn.sm.gho", { type: "button", text: "清除选择", disabled: true });
 
+  const reset = h("button.btn.sm",{type:"button",text:"清空筛选",on:{click:()=>{
+    search.value=roleSelect.value=statusSelect.value=groups.picker.value="";
+    filters.query=filters.role=filters.status="";
+    groups.picker.dispatchEvent(new Event("change"));
+  }}});
   const toolbar = h(
-    "div.toolbar",
+    "div.toolbar.ff-members",
     null,
     search,
     roleSelect,
     statusSelect,
-    h("span.spacer"),
-    quotaButton,
-    suspendButton,
+    groups.picker,
+    reset,
+
   );
 
   const selectionText = h("span", { text: "已选 0 个用户" });
@@ -159,18 +191,14 @@ export async function render(ctx: PageContext): Promise<void> {
     "div.toolbar.sel",
     { style: { display: "none" } },
     selectionText,
+    groupButton, quotaButton, suspendButton,
     h("span.spacer"),
     clearButton,
   );
 
-  const bottomNote = h("div.note", {
-    text:
-      "「暂停」与「封禁」都会让网页登录和 API 同时失效，确认后自动发通知邮件给用户。" +
-      "管理员账号不能被处置，免得把自己锁在外面；管理员也不能改自己的角色，换角色要另一位管理员动手。" +
-      "「新建用户」建的账号邮箱直接是已验证状态，密码由你告诉对方。",
-  });
-
-  pad.append(statsSlot, toolbar, selectionBar, listSlot, bottomNote);
+  const bottomNote=h("div.note",{text:"暂停或封禁后，网页登录和 API 访问将同时失效。管理员账号受保护，不能暂停或封禁。"});
+  if(directory)pad.append(toolbar,listSlot);
+  else pad.append(statsSlot,toolbar,selectionBar,listSlot,bottomNote);
 
   quotaButton.addEventListener("click", () => {
     const targets = selectedRows();
@@ -190,7 +218,7 @@ export async function render(ctx: PageContext): Promise<void> {
   /* ---------------- 数据加载 ---------------- */
 
   async function loadAll(): Promise<void> {
-    await Promise.all([loadStats(), loadUsers()]);
+    await Promise.all([directory?null:loadStats(), groups.load().then(loadUsers)]);
   }
 
   async function loadStats(): Promise<void> {
@@ -211,18 +239,28 @@ export async function render(ctx: PageContext): Promise<void> {
     }
   }
 
+  let currentSearch: AbortController | undefined;
+  ctx.signal.addEventListener("abort",()=>currentSearch?.abort(),{once:true});
   async function loadUsers(): Promise<void> {
+    if (ctx.signal.aborted) return;
+    reset.disabled = !(filters.query || filters.role || filters.status || groups.current() || filters.page>1);
+    currentSearch?.abort();
+    const {signal} = currentSearch = new AbortController();
     listSlot.replaceChildren(skeletonRows(4));
     try {
       const page = await requestPage<AdminUserRow>("/admin/users", {
+        signal,
         query: {
           query: filters.query || undefined,
+          usage: nearQuota?"near_quota":undefined,
+          group_id: groups.current() || undefined,
           role: filters.role || undefined,
           status: filters.status || undefined,
           page: filters.page,
           per_page: PER_PAGE,
         },
       });
+      if(signal.aborted||!pad.isConnected)return;
       rows = page.items;
       meta = page.meta;
       // 页码越界（例如期间删了账号）就退回第一页，而不是给个空表格
@@ -234,6 +272,7 @@ export async function render(ctx: PageContext): Promise<void> {
       }
       renderList();
     } catch (err) {
+      if(signal.aborted)return;
       listSlot.replaceChildren(errorBlock(err, () => void loadUsers()));
     }
   }
@@ -248,34 +287,20 @@ export async function render(ctx: PageContext): Promise<void> {
           null,
           emptyState(
             "👥",
-            filters.query || filters.role || filters.status
+            filters.query || filters.role || filters.status || groups.current()
               ? "没有匹配的用户。换个关键词，或清空筛选条件。"
-              : "还没有用户。",
-            h("button.btn.sm", {
-              type: "button",
-              text: "清空筛选",
-              on: {
-                click: () => {
-                  search.value = "";
-                  roleSelect.value = "";
-                  statusSelect.value = "";
-                  filters.query = "";
-                  filters.role = "";
-                  filters.status = "";
-                  filters.page = 1;
-                  resetSelection();
-                  syncUrl();
-                  void loadUsers();
-                },
-              },
-            }),
+              : nearQuota?"没有达到预警线的用户。":"还没有用户。",
+            reset.disabled ? undefined : h("button.btn.sm", {text:"清空筛选",on:{click:()=>reset.click()}}),
           ),
         ),
       );
       return;
     }
     const paginator = buildPagination();
-    listSlot.replaceChildren(...[buildTable(), paginator].filter((node): node is HTMLElement => node !== null));
+    const content=directory?h("div.px-owners",null,...rows.map(row=>h("a.card",{
+      href:"#/albums?uid="+encodeURIComponent(row.uid)
+    },h("b",{text:accountLabel(row)}),h("span.tip",{text:"UID "+row.uid+" · "+row.image_count+" 张 · "+formatBytes(row.used_bytes)}),h("span",{text:"进入图库 →"})))):buildTable();
+    listSlot.replaceChildren(...[content, paginator].filter((node): node is HTMLElement => node !== null));
   }
 
   function buildPagination(): HTMLElement | null {
@@ -348,6 +373,7 @@ export async function render(ctx: PageContext): Promise<void> {
         row.guest
           ? h("div.mono", { style: { fontSize: "11px", color: "var(--faint)" }, text: row.email })
           : null,
+        row.group_id ? h('span.tag', {text:groups.find(row.group_id)?.name ?? '已分组'}) : null,
         row.rate_custom
           ? h("span.tag", { title: "该账号单独设置了频率限制", text: "限流自定义" })
           : null,
@@ -371,9 +397,9 @@ export async function render(ctx: PageContext): Promise<void> {
    */
   async function impersonate(row: AdminUserRow, button: HTMLButtonElement): Promise<void> {
     const ok = await confirmDialog({
-      title: `以 u_${row.uid} 的身份登录`,
+      title: `以 ${accountLabel(row)} 的身份登录`,
       message:
-        `不需要对方密码，会直接以 ${row.email} 的身份进入站点；期间的所有操作都算在对方名下。` +
+        `不需要对方密码，会直接以 ${accountLabel(row)} 的身份进入站点；期间的所有操作都算在对方名下。` +
         "<br>页面顶部会显示提示条，点「切回管理员」即可恢复；本次切换会写入审计日志。",
       confirmText: "切换登录",
     });
@@ -381,8 +407,9 @@ export async function render(ctx: PageContext): Promise<void> {
     button.disabled = true;
     try {
       await request(`/admin/users/${row.id}/impersonate`, { method: "POST" });
-      toast(`已切换到 u_${row.uid}，可以随时切回`);
+      toast(`已切换到 ${accountLabel(row)}，可以随时切回`);
       // 身份换了，整页重载最干净：缓存里的用户、配额、相册都要按新身份重取
+      history.replaceState(null,"","#/workspace");
       window.location.reload();
     } catch (err) {
       toastError(err);
@@ -391,22 +418,26 @@ export async function render(ctx: PageContext): Promise<void> {
   }
 
   function usageCell(row: AdminUserRow): HTMLElement {
-    if (!row.quota_bytes || row.quota_bytes <= 0) {
-      return h("span", { style: { fontSize: "12px", color: "var(--faint)" }, text: "—" });
+    const cap = groups.find(row.group_id)?.quota_cap;
+    const effective = cap && cap>0 ? (row.quota_bytes>0?Math.min(cap,row.quota_bytes):cap) : row.quota_bytes;
+    if (effective <= 0) {
+      return h("span", { style: { fontSize: "12px", color: "var(--muted)" }, text: formatBytes(row.used_bytes)+" / 不限" });
     }
     return h(
       "div",
       null,
-      progressBar(row.used_bytes, row.quota_bytes),
+      progressBar(row.used_bytes, effective),
       h("span", {
         style: { fontSize: "12px", color: "var(--muted)" },
-        text: `${formatBytes(row.used_bytes)} / ${formatBytes(row.quota_bytes)}`,
+        text: `${formatBytes(row.used_bytes)} / ${formatBytes(effective)}`,
+        title: '个人配额 ' + formatBytes(row.quota_bytes),
       }),
     );
   }
 
   function actionsCell(row: AdminUserRow): HTMLElement {
     const box = h("div.flexline", { style: { gap: "6px", flexWrap: "wrap" } });
+    if(canOperateAccount(row.uid))box.append(h("button.btn.sm",{text:"调配额",on:{click:()=>openBatchQuotaDialog([row])}}));
     box.append(
       h("button.btn.sm", {
         type: "button",
@@ -421,6 +452,7 @@ export async function render(ctx: PageContext): Promise<void> {
       // 免登录切换：不用知道对方密码，直接以他的身份进站，随时能切回来。
       // 访客账号也切不得——那是给一个不接受登录的账号发登录凭据（见 core/guest.rs）
       (() => {
+        if (row.uid===getState().user?.uid) return h("span.tip",{text:"当前账号"});
         const allowed = canOperateAccount(row.uid) && !row.guest;
         const button = h("button.btn.sm", {
           type: "button",
@@ -429,8 +461,8 @@ export async function render(ctx: PageContext): Promise<void> {
           title: row.guest
             ? "访客账号是系统账号，不能切换登录"
             : allowed
-              ? `以 u_${row.uid} 的身份登录（不需要对方密码，可随时切回）`
-              : "安装时创建的管理员，不能切进去用",
+              ? `以 ${accountLabel(row)} 的身份登录（不需要对方密码，可随时切回）`
+              : "无法切换到安装时创建的管理员账号",
           on: {
             click: (event) => {
               if (allowed) void impersonate(row, event.currentTarget as HTMLButtonElement);
@@ -521,14 +553,15 @@ export async function render(ctx: PageContext): Promise<void> {
     // 选中数固定在最左，操作在右：管理员扫一眼就知道这批操作会作用到几个账号
     selectionBar.style.display = count > 0 ? "" : "none";
     quotaButton.disabled = count === 0;
-    suspendButton.disabled = count === 0;
+    suspendButton.disabled = !selectedRows().some(row=>row.role!=="admin");
+    suspendButton.title = suspendButton.disabled ? "请选择非管理员账号" : "";
     clearButton.disabled = count === 0;
   }
 
   async function restoreUser(row: AdminUserRow, button: HTMLButtonElement, label: string): Promise<void> {
     const ok = await confirmDialog({
       title: `${label}账号`,
-      message: `${row.email}（u_${row.uid}）恢复后可以重新登录并使用 API。是否继续？`,
+      message: `${accountLabel(row)}恢复后可以重新登录并使用 API。是否继续？`,
       confirmText: label,
     });
     if (!ok) return;
@@ -571,7 +604,7 @@ export async function render(ctx: PageContext): Promise<void> {
     const ok = await confirmDialog({
       title: "删除账号",
       message:
-        `删除后 ${row.email}（u_${row.uid}）的相册、图片、令牌与会话一起消失，` +
+        `删除后 ${accountLabel(row)}的相册、图片、令牌与会话将清除，名下团队将解散并通知成员，` +
         "不再被别人引用的文件当场从磁盘上删掉，且无法撤销。" +
         "<br>照着输入邮箱确认。",
       confirmText: "删除账号",
@@ -602,7 +635,7 @@ export async function render(ctx: PageContext): Promise<void> {
     const confirm = h("button.btn.pri", { type: "button", text: `设置 ${targets.length} 个账号` });
 
     const handle = openModal({
-      title: `批量设置配额（${targets.length} 个账号）`,
+      title: targets.length===1?"调整个人配额":`批量设置配额（${targets.length} 个账号）`,
       body: [
         qtip(
           "warn",
@@ -620,7 +653,7 @@ export async function render(ctx: PageContext): Promise<void> {
           style: { margin: "8px 0 0", paddingLeft: "20px", fontSize: "12px", color: "var(--muted)" },
           html: targets
             .slice(0, 12)
-            .map((row) => `<li>${escapeText(row.email)}（u_${escapeText(row.uid)}）</li>`)
+            .map((row) => `<li>${escapeText(accountLabel(row))}</li>`)
             .join("") + (targets.length > 12 ? `<li>…等共 ${targets.length} 个</li>` : ""),
         }),
         errorLine,
@@ -676,7 +709,7 @@ export async function render(ctx: PageContext): Promise<void> {
     const ok = await confirmDialog({
       title: "设为管理员",
       message:
-        `把 ${row.email}（u_${row.uid}）设为管理员？` +
+        `把 ${accountLabel(row)}设为管理员？` +
         "管理员可以看到所有用户的内容与统计、改系统设置、处置账号，且不能被暂停或封禁。",
       confirmText: "设为管理员",
     });
@@ -998,13 +1031,16 @@ export async function render(ctx: PageContext): Promise<void> {
    * updateQuery 会触发整页重渲染，搜索框会被重建，光标与输入内容都会丢。
    */
   function syncUrl(): void {
+    if(ctx.signal.aborted)return;
     const params = new URLSearchParams();
+    if(nearQuota)params.set("usage","near_quota");
     if (filters.query) params.set("q", filters.query);
     if (filters.role) params.set("role", filters.role);
+    if (groups.current()) params.set("group_id", groups.current());
     if (filters.status) params.set("status", filters.status);
     if (filters.page > 1) params.set("page", String(filters.page));
     const query = params.toString();
-    history.replaceState(null, "", `#/admin/users${query ? `?${query}` : ""}`);
+    history.replaceState(null, "", `#${ctx.path}${query ? `?${query}` : ""}`);
   }
 
   await loadAll();
@@ -1031,7 +1067,7 @@ async function runBatch(
     try {
       await action(target);
     } catch (err) {
-      failures.push({ who: `${target.email}（u_${target.uid}）`, message: errorText(err) });
+      failures.push({ who: `${accountLabel(target)}`, message: errorText(err) });
     }
   }
   onProgress(targets.length, targets.length);

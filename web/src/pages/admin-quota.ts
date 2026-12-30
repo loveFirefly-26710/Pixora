@@ -1,3 +1,4 @@
+import {accountLabel as displayUser} from "../core/state";
 /**
  * 配额与容量（`#/admin/quota`）。
  *
@@ -160,7 +161,7 @@ function view(
   };
 
   return [
-    pageHead("配额与容量", "系统总额、默认注册配额、已分配合计的联动校验，以及容量触顶自动关闭注册。"),
+    pageHead("配额与容量", "设置站点总容量和新用户默认配额。可在容量达到上限时自动关闭注册。"),
     h("div.row", { style: { marginBottom: "14px" } }, capacityCard(draft, data, storage), allocationCard(data)),
     h("div.row", { style: { marginBottom: "14px" } }, defaultsCard(draft), autoCloseCard(draft, data)),
     ...(rate
@@ -336,7 +337,7 @@ function autoCloseCard(draft: QuotaDraft, data: QuotaAdmin): HTMLElement {
         qtip(
           "info",
           "未启用自动关闭",
-          `${usedText}。注册入口由「系统设置」里的开关控制。`,
+          `${usedText}。注册入口由「站点设置」里的开关控制。`,
         ),
       );
       return;
@@ -438,7 +439,7 @@ function topUsersCard(reload: () => void, data: QuotaAdmin): HTMLElement {
     });
     return [
       h("span.mono", { text: user.uid }),
-      txt(user.email),
+      txt(displayUser(user)),
       h("div.flexline", null, ...role),
       txt(formatBytes(user.quota_bytes)),
       txt(formatBytes(user.used_bytes)),
@@ -456,7 +457,7 @@ function topUsersCard(reload: () => void, data: QuotaAdmin): HTMLElement {
 /** 单个用户调配额：弹窗输入新配额，超额时把服务端的「还差多少」原样显示出来。 */
 async function adjustQuota(reload: () => void, user: AdminUserRow): Promise<void> {
   const input = await promptDialog({
-    title: `调整 u_${user.uid} 的配额`,
+    title: `调整 ${displayUser(user)} 的配额`,
     label: "新配额（GB）",
     value: toGigabytes(user.quota_bytes),
     placeholder: "50",

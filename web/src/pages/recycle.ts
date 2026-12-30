@@ -1,3 +1,4 @@
+import {accountLabel as displayOwner} from "../core/state";
 /**
  * 回收站（`#/recycle`）。
  *
@@ -74,19 +75,19 @@ async function paint(
   reload: () => void,
   viewingUid: string | null,
 ): Promise<void> {
-  root.append(pageHead("回收站", "删除的图片与相册先留在这里，可以恢复或彻底删除。"));
+  root.append(pageHead("回收站", "查看已删除的图片与相册，或恢复到图库。"));
   if (viewingUid) root.append(recycleViewBanner(viewingUid));
   root.append(
     retention > 0
       ? qtip(
           "info",
           `保留 ${retention} 天`,
-          `回收站里的内容仍然算${viewingUid ? "对方" : "你"}的已用额度（文件还占着盘），彻底删除或清空之后才会释放。超过 ${retention} 天由后台自动彻底删除。`,
+          `回收期间仍占用${viewingUid ? "该用户的" : ""}存储空间。${retention} 天后自动清除，彻底删除后无法恢复。`,
         )
       : qtip(
           "warn",
           "回收站已关闭",
-          "管理员把保留天数设成了 0，删除即彻底删除，无法恢复。",
+          "当前站点不保留已删除的图片。删除后无法恢复。",
         ),
   );
   if (retention === 0) return;
@@ -118,10 +119,10 @@ function recycleViewBanner(uid: string): HTMLElement {
   const label = banner.querySelector("b");
   const sub = label?.nextElementSibling;
   if (sub) sub.textContent = "管理员自己的回收站已隐藏 · 本次访问已记录审计日志";
-  void requestPage<AdminUserRow>("/admin/users", { query: { query: uid, per_page: 1 } })
+  void requestPage<AdminUserRow>("/admin/users", { query: { query: uid, per_page: 20 } })
     .then((page) => {
-      const row = page.items.find((entry) => entry.uid === uid) ?? page.items[0];
-      if (row?.email && label) label.textContent = `正在查看用户 u_${uid}（${row.email}）的回收站`;
+      const row = page.items.find((entry) => entry.uid === uid);
+      if (row?.email && label) label.textContent = `正在查看用户 ${displayOwner(row)}的回收站`;
     })
     .catch(() => {
       /* 邮箱拿不到就保留 uid */
@@ -416,7 +417,7 @@ async function loadImages(
 
   const render = (): void => {
     if (state.total === 0) {
-      mount(host, emptyState("🗑", "回收站是空的。删除的图片会先到这里，保留期内都能恢复。"));
+      mount(host, emptyState("🗑", "回收站为空。"));
       return;
     }
 

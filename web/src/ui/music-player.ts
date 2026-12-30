@@ -248,7 +248,15 @@ export function mountMusicPanel(): void {
   // 手机上的侧栏是底部抽屉：加一层可点击的暗幕，点它等于关掉，
   // 同时把背景页面的滚动锁住（样式在 theme.css 的窄屏段）。
   const scrim = h("div.music-scrim", { "aria-hidden": "true" });
-  scrim.addEventListener("click", () => closePanel());
+  const dismissOutside=(event:Event)=>{
+    if(!musicState().panelOpen||event.composedPath().includes(panel))return;
+    if(event.target instanceof Element&&event.target.closest("[data-music-queue]"))return;
+    panelReturnFocus=null;
+    closePanel();
+  };
+  document.addEventListener("pointerdown",dismissOutside,true);
+  document.addEventListener("click",dismissOutside,true);
+  window.addEventListener("hashchange",()=>{if(musicState().panelOpen)closePanel()});
   close.addEventListener("click", () => closePanel());
   for (const button of tabs.querySelectorAll<HTMLButtonElement>("[data-music-tab]")) {
     button.addEventListener("click", () => {

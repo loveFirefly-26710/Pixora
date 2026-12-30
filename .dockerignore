@@ -21,3 +21,20 @@ docs/
 .env
 .env.*
 !.env.example
+
+# Exclude local test runs, credentials and backup archives.
+tmp/
+.preview/
+.workbuddy-ai/
+deploy/source-data/
+deploy/data/
+backups/
+**/*.zip
+**/*.db
+**/*.db-*
+**/install.token
+deploy/*.key
+deploy/.env*
+**/*.key
+**/*.pem
+deploy/restored-*/

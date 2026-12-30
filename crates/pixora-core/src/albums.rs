@@ -34,6 +34,7 @@ pub struct AlbumTotals {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AlbumPayload {
+    pub parent_id: Option<i64>,
     pub id: i64,
     pub name: String,
     pub slug: String,
@@ -54,7 +55,11 @@ pub struct AlbumUsage {
 
 impl AppState {
     /// 相册列表：侧边栏要全量，所以不分页。
-    pub async fn albums_payload(&self, viewer: &Viewer, uid: Option<&str>) -> Result<AlbumListPayload> {
+    pub async fn albums_payload(
+        &self,
+        viewer: &Viewer,
+        uid: Option<&str>,
+    ) -> Result<AlbumListPayload> {
         let owner = self.albums_owner(viewer, uid).await?;
         let albums = self.repo.list_albums_all(owner.id).await?;
         let aggregates: std::collections::HashMap<Option<i64>, (i64, i64)> = self
@@ -73,6 +78,7 @@ impl AppState {
 
         let (total_count, total_bytes) = self.album_totals(&aggregates);
 
+        let cap = self.group_for(owner.id).await?.map_or(0, |g| g.policy.quota_cap);
         Ok(AlbumListPayload {
             all: AlbumTotals {
                 id: None,
@@ -83,7 +89,7 @@ impl AppState {
             albums: payloads,
             usage: AlbumUsage {
                 used_bytes: owner.used_bytes.max(total_bytes),
-                quota_bytes: owner.quota_bytes,
+                quota_bytes: if cap > 0 { cap.min(owner.quota_bytes) } else { owner.quota_bytes },
             },
         })
     }
@@ -96,10 +102,20 @@ impl AppState {
         description: Option<&str>,
         visibility_value: Option<&str>,
     ) -> Result<AlbumPayload> {
-        let owner = viewer
-            .user()
-            .ok_or_else(|| AppError::Unauthorized)?
-            .clone();
+        self.create_album_in(viewer, name, slug, description, visibility_value, None)
+            .await
+    }
+
+    pub async fn create_album_in(
+        &self,
+        viewer: &Viewer,
+        name: &str,
+        slug: Option<&str>,
+        description: Option<&str>,
+        visibility_value: Option<&str>,
+        parent: Option<i64>,
+    ) -> Result<AlbumPayload> {
+        let owner = viewer.user().ok_or_else(|| AppError::Unauthorized)?.clone();
 
         let name = name.trim();
         if name.is_empty() {
@@ -115,22 +131,40 @@ impl AppState {
             return Err(AppError::Conflict(format!("已存在同名目录 {slug}")));
         }
 
-        let album = self
-            .repo
-            .create_album(&NewAlbum {
-                owner_id: owner.id,
-                name: name.to_string(),
-                slug,
-                description: description.map(str::to_string),
-                visibility: visibility_value
-                    .filter(|value| value.eq_ignore_ascii_case(visibility::PUBLIC))
-                    .map(|_| visibility::PUBLIC.to_string())
-                    .unwrap_or_else(|| visibility::PRIVATE.to_string()),
-                sort_order: 0,
-            })
-            .await?;
-
+        let new = NewAlbum {
+            owner_id: owner.id,
+            name: name.to_string(),
+            slug,
+            description: description.map(str::to_string),
+            visibility: visibility_value
+                .filter(|value| value.eq_ignore_ascii_case(visibility::PUBLIC))
+                .map(|_| visibility::PUBLIC.to_string())
+                .unwrap_or_else(|| visibility::PRIVATE.to_string()),
+            sort_order: 0,
+        };
+        let album = match parent {
+            None => self.repo.create_album(&new).await?,
+            Some(id) => self
+                .repo
+                .create_child_album(&new, id)
+                .await?
+                .ok_or_else(|| AppError::bad_request("父相册不可用或相册层级超过 8 层"))?,
+        };
         Ok(self.album_payload(&album, 0, 0).await)
+    }
+
+    pub async fn move_album_under(&self, owner: i64, id: i64, parent: i64) -> Result<()> {
+        if parent < 0
+            || !self
+                .repo
+                .move_album_under(owner, id, (parent != 0).then_some(parent))
+                .await?
+        {
+            return Err(AppError::bad_request(
+                "无法移动相册，请检查所属账号、默认相册、循环嵌套或 8 层上限",
+            ));
+        }
+        Ok(())
     }
 
     pub async fn update_album(
@@ -218,10 +252,12 @@ impl AppState {
         // 图片先进回收站：一张张按单张删除那套走，计数与链接才不会飘
         let images = self.repo.list_album_live_images(album_id).await?;
         let mut moved = 0i64;
+        let mut deleted_files: Vec<String> = Vec::new();
         for image in &images {
             let Ok(Some(blob)) = self.repo.find_blob_by_id(image.blob_id).await else {
                 continue;
             };
+            deleted_files.push(format!("{}.{}", blob.sha256, blob.ext));
             if let Some(owner) = owner.as_ref() {
                 self.unlink_view_for(
                     &blob.storage_driver,
@@ -249,23 +285,35 @@ impl AppState {
                 .await?;
             moved += 1;
         }
+        // 相册里的图被当成壁纸挑过：一起从背景设置里摘掉，
+        // 否则壁纸会一直指向已经 404 的地址
+        if !deleted_files.is_empty() {
+            if let Err(err) = self.settings.forget_backgrounds(&deleted_files).await {
+                tracing::warn!(error = %err, "清理背景设置里的失效壁纸失败");
+            }
+        }
+
         if let Some(owner) = owner.as_ref() {
             // 目录只删空的：图片链接都拆完了，这里通常就空了
-            self.prune_view_dir(
-                pixora_storage::names::LOCAL,
-                None,
-                &owner.uid,
-                &album.slug,
-            )
-            .await;
+            self.prune_view_dir(pixora_storage::names::LOCAL, None, &owner.uid, &album.slug)
+                .await;
         }
 
         // 相册行本身软删：列表里消失，但恢复时还要靠它把图片带回来
         self.repo.soft_delete_album(album_id, now).await?;
 
+        // 首页展示范围与命名集合里也留不得它，否则筛选条件永远匹配不上
+        if let Err(err) = self.settings.forget_album(album_id).await {
+            tracing::warn!(error = %err, album_id, "清理设置里的失效相册失败");
+        }
+
         // 回收站关着就是彻底删：相册行与其中的墓碑一起清掉
         if self.settings.retention_days().await? == 0 {
-            for image_id in self.repo.deleted_image_ids_in_album(album_id, 20_000).await? {
+            for image_id in self
+                .repo
+                .deleted_image_ids_in_album(album_id, 20_000)
+                .await?
+            {
                 if let Ok(Some(targets)) = self.repo.purge_image_row(image_id).await {
                     self.reclaim_purged(vec![targets]).await;
                 }
@@ -344,7 +392,10 @@ impl AppState {
         let actor_id = viewer.id();
 
         // 先清照片：镜像链接拆掉、墓碑行删掉，物理文件由 GC 收
-        let ids = self.repo.deleted_image_ids_in_album(album_id, 20_000).await?;
+        let ids = self
+            .repo
+            .deleted_image_ids_in_album(album_id, 20_000)
+            .await?;
         let count = ids.len() as i64;
         let owner = self.repo.find_user_by_id(album.owner_id).await?;
         for id in &ids {
@@ -369,13 +420,8 @@ impl AppState {
             }
         }
         if let Some(owner) = owner.as_ref() {
-            self.prune_view_dir(
-                pixora_storage::names::LOCAL,
-                None,
-                &owner.uid,
-                &album.slug,
-            )
-            .await;
+            self.prune_view_dir(pixora_storage::names::LOCAL, None, &owner.uid, &album.slug)
+                .await;
         }
 
         self.repo.delete_album(album_id).await?;
@@ -447,10 +493,7 @@ impl AppState {
                 .await?
                 .ok_or_else(|| AppError::not_found("用户")),
             Some(_) => Err(AppError::forbidden("只能查看自己的相册")),
-            None => viewer
-                .user()
-                .cloned()
-                .ok_or_else(|| AppError::Unauthorized),
+            None => viewer.user().cloned().ok_or_else(|| AppError::Unauthorized),
         }
     }
 
@@ -467,7 +510,13 @@ impl AppState {
 
     async fn album_payload(&self, album: &Album, image_count: i64, bytes: i64) -> AlbumPayload {
         let cover_url = match album.cover_blob_id {
-            Some(blob_id) if self.repo.owner_has_blob(album.owner_id, blob_id).await.unwrap_or(false) => {
+            Some(blob_id)
+                if self
+                    .repo
+                    .owner_has_blob(album.owner_id, blob_id)
+                    .await
+                    .unwrap_or(false) =>
+            {
                 match self.repo.find_blob_by_id(blob_id).await {
                     Ok(Some(blob)) => Some(self.direct_url(&blob.sha256, &blob.ext, true).await),
                     _ => None,
@@ -476,6 +525,7 @@ impl AppState {
             _ => None,
         };
         AlbumPayload {
+            parent_id: album.parent_id,
             id: album.id,
             name: album.name.clone(),
             slug: album.slug.clone(),
@@ -501,7 +551,6 @@ impl AppState {
         }
         (count, bytes)
     }
-
 }
 
 #[cfg(test)]
@@ -542,7 +591,10 @@ mod tests {
             last_login_ip: None,
         };
         let viewer = Viewer::User(user);
-        assert_eq!(viewer.target_owner_id(None).unwrap().as_deref(), Some("1001"));
+        assert_eq!(
+            viewer.target_owner_id(None).unwrap().as_deref(),
+            Some("1001")
+        );
         assert!(viewer.target_owner_id(Some("2044")).is_err());
     }
 }

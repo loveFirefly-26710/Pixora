@@ -1,0 +1,245 @@
+/* Shared controls, dialogs and actions use the active theme in both workspaces. */
+:where(.app,.modal,.music-panel) :is(a,button,summary,[tabindex]):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 3px;
+}
+:where(.app,.modal) .btn {
+  font-weight: 550;
+  text-align: center;
+  transition: color .15s, background-color .15s, border-color .15s, box-shadow .15s;
+}
+:where(.app,.modal) .btn:disabled, :where(.app,.modal) [aria-disabled=true] {
+  cursor: not-allowed;
+  opacity: .54;
+  box-shadow: none;
+}
+:is(.app,.modal) .btn.dgr:not(.pri) {
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+:is(.app,.modal) .btn.dgr:not(.pri):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 15%, transparent);
+  border-color: var(--danger);
+}
+.card .card-heading { gap: 8px 14px; align-items: center; flex-wrap: wrap }
+.card .card-heading h4 { margin-right: auto; line-height: 1.45; font-weight: 650 }
+:is(.card,.sheet-body) :is(.tip, .muted) { line-height: 1.65; overflow-wrap: anywhere }
+:is(.card,.sheet-body) .fld { min-width: 0 }
+:is(.card,.sheet-body) .fld > label.f { line-height: 1.5; font-weight: 550 }
+:is(.card,.sheet-body) .fld > .tip { margin-top: 6px; font-size: 13px }
+:is(.card,.sheet-body) :is(textarea,input,select).ipt {
+  padding: 10px 12px;
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+  border: 1px solid var(--border2);
+  border-radius: 11px;
+  background-color: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.55;
+}
+:is(.card,.sheet-body) select.ipt { padding-right: 36px }
+:is(.card,.sheet-body) textarea.ipt { resize: vertical; display: block }
+:is(.card,.sheet-body) .ipt:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+.modal .sheet { border: 1px solid var(--border); background: var(--surface-solid); color: var(--text) }
+.modal .sheet .sheet-head { padding: 14px 20px; min-height: 60px }
+.modal .sheet .sheet-head > b { font: inherit; font-size: 18px; font-weight: 650; letter-spacing: .02em }
+.modal .sheet-head button[aria-label="关闭"] {
+  display: grid; place-items: center; width: 34px; min-height: 34px;
+  border: 0; padding: 0; background: var(--primary-soft); color: var(--primary); border-radius: 10px;
+}
+.modal .sheet .sheet-body { padding: 20px; overscroll-behavior: contain }
+.modal .sheet .sheet-foot { align-items: center; padding: 14px 20px calc(14px + var(--safe-bottom)); background: var(--surface-solid) }
+.modal .sheet-foot .btn { min-height: 40px }
+@media(min-width:851px){ .usermenu .menu .mobile-directory { display: none } }
+@media(min-width:768px){
+  .modal .sheet:has(.about-content) { width: min(92vw,530px) }
+  .modal .sheet.wide:has(.site-map) { width: min(92vw,960px); max-width: 960px }
+}
+
+/* About, feedback and site preferences */
+.about-content,.feedback-form { display: grid; grid-template-columns: minmax(0,1fr); gap: 16px }
+.about-intro { display: flex; gap: 12px; border-radius: 14px; background: var(--primary-soft); padding: 16px; align-items: flex-start }
+.about-intro > svg { width: 24px; height: 24px; flex-shrink: 0; color: var(--primary) }
+.about-intro strong { overflow-wrap: anywhere; font-size: 16px }
+.about-intro p { font-size: 14px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; margin: 5px 0 0 }
+.about-content :is(.tip,.feedback-count,.feedback-head h3), .site-preferences :is(.fld,.tip), .feedback-form .fld { margin: 0 }
+.feedback-head,.preference-actions { display: flex; align-items: center; gap: 8px 14px; justify-content: space-between; flex-wrap: wrap }
+.feedback-head h3 { font-size: 17px; font-weight: 650 }
+.feedback-head .tip, .feedback-count { font-size: 12px; color: var(--muted) }
+.feedback-form .feedback-count { text-align: end; margin-top: -10px; font-variant-numeric: tabular-nums }
+.feedback-count.over { color: var(--danger) }
+.feedback-form .fld > textarea { min-height: 122px }
+.preference-actions .btn { margin-left: auto }
+
+/* Page index */
+.modal .sheet:has(.site-map) .sheet-body { padding-block: 0 20px }
+.modal .site-map { display: block }
+.map-header {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  position: sticky; top: 0; z-index: 2; padding: 16px 0;
+  background: var(--surface-solid);
+}
+.site-map .map-header input { flex: 1 1 215px }
+.map-count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; min-width: 58px }
+.map-filters:empty { display: none }
+.map-filters,.vault .vault-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; background: var(--primary-soft); border-radius: 12px }
+.map-filters button,.vault .vault-tabs .btn.sm {
+  background: transparent; color: var(--muted); font: inherit; font-size: 14px; font-weight: 550;
+  border: 0; border-radius: 9px; padding: 7px 12px; min-height: 35px; box-shadow: none; cursor: pointer;
+}
+.map-filters button[aria-pressed=true],.vault .vault-tabs .btn.sm[aria-pressed=true] {
+  background: var(--surface-solid); color: var(--primary); box-shadow: 0 1px 5px rgb(0 70 58 / .08);
+}
+.map-filters button:hover,.vault .vault-tabs .btn.sm:not(:disabled):hover { color: var(--primary) }
+.map-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px }
+.map-grid > section { background: var(--surface-2); border-radius: 15px; padding: 12px; border: 1px solid var(--border) }
+.map-grid h3 { margin: 0 4px 9px; display: flex; align-items: center; justify-content: space-between; font-size: 15px; font-weight: 650 }
+.map-grid h3 small { font-size: 12px; color: var(--muted); font-weight: 400 }
+.map-links { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(124px,100%),1fr)); gap: 4px }
+.map-links a {
+  display: flex; align-items: center; gap: 7px; border-radius: 9px;
+  font-size: 14px; min-height: 34px; padding: 6px; color: var(--text); text-decoration: none;
+}
+.map-links a svg { color: var(--primary); width: 16px; height: 16px; flex: none }
+.map-links a:is([aria-current],:hover,:focus-visible) { color: var(--primary); background: var(--primary-soft) }
+.map-links a[aria-current] { font-weight: 600 }
+.map-empty { grid-column: 1/-1; display: grid; justify-items: center; gap: 12px; padding: 32px 0; font-size: 14px; color: var(--muted) }
+
+/* Share management */
+.px-shares .share-help { color: var(--muted); margin: -6px 0 18px; font-size: 14px; line-height: 1.7 }
+.px-shares .share-help a { margin-inline: 4px; color: var(--primary); font-weight: 550 }
+.px-shares .px-records td { font-variant-numeric: tabular-nums }
+.px-shares .px-records tr[data-status=due] .share-deadline { color: var(--warning); font-weight: 550 }
+.px-shares .share-pin-actions { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; font-size: 13px }
+.px-shares .share-pin-actions > * { white-space: nowrap }
+.px-shares .share-pin-actions .pin-open {
+  display: inline-flex; align-items: center; color: var(--primary); background: var(--primary-soft);
+  border: 0; padding: 6px 10px; min-height: 34px; font-weight: 550; font-size: 13px; border-radius: 9px;
+}
+.px-shares .share-pin-actions .pin-edit { color: var(--muted); padding: 6px 2px }
+.px-shares .px-share-tools { gap: 6px; font-size: 13px }
+.px-shares .px-share-tools :is(a,button) { padding: 7px 9px; border-radius: 8px; min-height: 34px }
+.px-shares .px-share-tools button:first-of-type:not(.px-danger) { background: var(--primary-soft); font-weight: 550 }
+.px-shares .px-share-tools :is(a,button):hover { text-decoration: none; background: var(--primary-soft) }
+.px-shares .px-share-tools .px-danger:hover { background: var(--danger-soft) }
+@media(min-width:851px){
+  .px-shares .px-records td:nth-child(2) { min-width: 106px }
+  .px-shares .px-records td:nth-child(3) { width: 17%; min-width: 120px }
+  .px-shares .px-records td:first-child { width: 31% }
+  .px-shares .px-records tbody tr:not(.is-selected):hover { background: var(--surface-2) }
+}
+.vault .vault-tabs { align-self: flex-start }
+.vault .vault-tabs .btn.sm:disabled { cursor: wait }
+.vault .vault-progress:not([hidden]),.vault > .vault-stack > div > [role=alert] {
+  background: var(--primary-soft); color: var(--primary); padding: 12px 16px; border-radius: 12px; font-size: 14px;
+}
+.vault .vault-entry > .vault-row { gap: 8px; flex-wrap: wrap }
+.vault .vault-entry .btn.sm { min-height: 35px; border-radius: 10px; padding: 7px 12px }
+.vault .vault-entry > div > b { font-weight: 600 }
+.vault .vault-entry > div > .tip { margin-top: 5px }
+.vault .vault-entry code { display: inline-block; max-width: 100%; margin-top: 5px; font-variant-numeric: tabular-nums }
+.vault-confirm { display: grid; gap: 12px; overflow-wrap: anywhere }
+.vault-confirm code { color: var(--muted); font-size: 13px }
+.vault-confirm .tip { margin: 0; padding: 12px; border-radius: 12px; background: var(--danger-soft) }
+@media(max-width:767px){
+  .modal .sheet .sheet-head { min-height: 52px; padding: 10px 16px }
+  .modal .sheet .sheet-body { padding: 16px }
+  .modal .sheet .sheet-foot { padding: 12px 16px calc(12px + var(--safe-bottom)); gap: 8px }
+  .modal .sheet-head button[aria-label="关闭"] { width: 36px; height: 36px }
+  .map-header { gap: 8px; padding: 12px 0 }
+  .map-header input.ipt { flex-basis: 100% }
+  .map-filters { flex: 1 }
+  .map-filters button { flex: 1; font-size: 13px; white-space: nowrap; padding: 6px 4px }
+  .map-count { display: none }
+  .map-grid { grid-template-columns: minmax(0,1fr); gap: 10px }
+  .map-links a { min-height: 42px }
+  .map-grid > section { padding: 12px }
+  .vault .vault-tabs .btn.sm { flex: auto; font-size: 13px; padding-inline: 9px }
+  .vault .vault-entry > .vault-row { width: 100%; gap: 7px }
+  .vault .vault-entry > .vault-row .btn { flex-grow: 1 }
+}
+@media(max-width:600px) {
+  .px-shares .px-records tr { padding: 14px; gap: 10px 12px }
+  .px-shares .px-share-tools { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); width: 100% }
+  .px-shares .px-share-tools > * { font-size: 14px; min-height: 39px }
+  .px-shares .px-records td:nth-child(3) { margin-left: 0; width: 100% }
+  .px-shares .share-pin-actions { justify-content: space-between; gap: 8px }
+  .px-shares .share-pin-actions button { min-height: 38px }
+  .px-shares .px-share-mini { max-width: none; width: 100% }
+  .feedback-form .fld > textarea { min-height: 96px }
+}
+
+/* Keep selection tools available while scrolling long libraries. */
+.gallery-head .px-gallery-heading p { margin: 6px 0 0 }
+.gallery-head > .flexline { align-items: center; gap: 8px }
+.gallery-head .btn { min-height: 35px }
+.app .ff-heading { padding-inline-start: 14px }
+.app .ff-heading::before { background: linear-gradient(var(--primary), var(--primary-2)); width: 3px; border-radius: 4px }
+.app .ff-heading p { max-width: 72ch; line-height: 1.7 }
+.app .px-bulk,.app .albums-toolbar .sel-wide.on { align-items: center; gap: 7px }
+.app .px-bulk .selection-hint { font-size: 13px; color: var(--muted) }
+.app .px-bulk:has(b) {
+  padding: 10px 12px; border: 1px solid var(--border2); border-radius: 14px;
+  background: var(--surface-solid); box-shadow: var(--shadow-soft);
+  position: sticky; top: var(--nav-h); z-index: 6;
+}
+.app .px-bulk b,.app .selection-count { color: var(--primary); font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap }
+.app :is(.albums-toolbar,.px-bulk) .btn.action-links {
+  border-color: var(--border2); background: var(--primary-soft); color: var(--primary);
+}
+.app :is(.px-bulk,.albums-toolbar) .btn.sm { min-height: 35px }
+.app .px-bulk .btn.dgr { margin-left: auto }
+.app .upload-mobile .mentry { padding: 14px 5px; min-height: 92px }
+.app .upload-mobile .mentry small { line-height: 1.5; font-size: 12px }
+.app .upload-mobile .mentry .ic { font-size: 20px; color: var(--primary) }
+.app .share-empty { padding: 28px 16px; text-align: center; font-size: 14px; color: var(--muted); line-height: 1.7 }
+@media(max-width:767px) {
+  .app .gallery-head > .flexline { width: 100%; gap: 6px }
+  .app .gallery-head .btn.sm { flex: auto; padding-inline: 8px; min-height: 37px }
+  .px-bulk .selection-hint { display: none }
+  .app .px-bulk:has(b) { padding: 8px; gap: 6px; justify-content: space-between }
+  .app .px-bulk:has(b) .btn { flex-grow: 1; font-size: 13px; padding: 6px 8px }
+  .app .px-bulk:has(b) b { margin-inline: 4px; font-size: 13px }
+  .app .albums-body .albums-toolbar:has(.sel-wide.on) { padding: 0 9px }
+  .app .albums-toolbar .sel-wide.on {
+    display: grid; grid-template-columns: repeat(4,minmax(0,1fr));
+    gap: 6px; padding: 9px 0; border: 0;
+  }
+  .app .albums-toolbar .sel-wide.on .selection-count { grid-column: span 2; margin: 0; font-size: 13px }
+  .app .albums-toolbar .sel-wide.on .btn {
+    min-width: 0; height: 36px; margin: 0; padding: 6px 2px; border-radius: 9px; font-size: 12px; line-height: 1.25;
+  }
+  .app .albums-toolbar .sel-wide.on .spacer { display: none }
+  .app .albums-toolbar .sel-wide.on:not(.viewing-other) :is(.action-later,.dgr) { grid-column: span 2 }
+  .app .albums-toolbar .sel-wide.on.viewing-other .dgr { grid-column: 1/-1 }
+  .app .ff-heading p { font-size: 13px }
+}
+@media(prefers-reduced-motion:reduce){
+  .app :is(.btn,.ipt,.f),.modal :is(.btn,.ipt,.f,.sheet) { transition: none; animation: none }
+}
+
+.app .settings-card .settings-tip.public-warning { color: var(--warning); font-weight: 600 }
+.app .settings-card .settings-tip { line-height: 1.7; max-width: 60ch }
+.app .px-side + .shell-body .px-tabs { margin: 0 0 6px; padding-inline: 0 }
+.app .px-side + .shell-body .route-page > .pad { padding-top: 12px }
+.app .px-side + .shell-body table.responsive th { font-weight: 600; font-family: inherit; font-size: 12px; letter-spacing: .02em; color: var(--muted) }
+.app .px-side + .shell-body table.responsive td .btn { min-height: 32px }
+.app .px-side + .shell-body .ff-members { gap: 8px; flex-wrap: wrap }
+.app .px-side + .shell-body .ff-members input.f { flex: 1 1 230px }
+.app .px-side + .shell-body .ff-members .btn { min-height: 38px }
+@media (max-width: 600px) {
+  .app .px-side + .shell-body .ff-members { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .app .px-side + .shell-body .ff-members input.f { grid-column: 1/-1 }
+  .app .ff-members .spacer { display: none }
+  .app .px-side + .shell-body .ff-members > .f { max-width: none!important; min-width: 0 }
+  .app .px-side + .shell-body .ff-members .btn { grid-column: 2 }
+  .app .px-side + .shell-body .ff-heading { margin-top: 2px; margin-bottom: 14px }
+}

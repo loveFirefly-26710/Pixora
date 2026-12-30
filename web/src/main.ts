@@ -1,3 +1,4 @@
+import "./styles/workspace.css";
 /**
  * 应用入口。
  *
@@ -9,8 +10,17 @@
 import "./styles/tokens.css";
 import "./styles/components.css";
 import "./styles/theme.css";
+import "./styles/firefly.css";
+import "./styles/layout.css";
+import "./styles/profile-sharing.css";
+import "./styles/share-manager.css";
+import "./styles/controls.css";
+import "./styles/refinements.css";
+import "./styles/library.css";
+import "./styles/plaza.css";
 
 import {
+  currentPath,
   navigate,
   route,
   setNavigateHook,
@@ -19,45 +29,76 @@ import {
 } from "./core/router";
 import { initTheme } from "./core/theme";
 import { backgroundReady } from "./core/background";
-import { bootstrap, getState, setUser, subscribe, updateUser } from "./core/state";
-import { mountShell, refreshNav } from "./ui/shell";
-import { openModal } from "./core/modal";
+import { bootstrap, getState, setViewingUid, setUser, subscribe, loadSite } from "./core/state";
+import { logoutNow, mountShell, refreshNav } from "./ui/shell";
+import { closeAllModals, openModal } from "./core/modal";
 import { h } from "./core/dom";
 import { onSessionExpired, request } from "./core/api";
 import { toast, toastError } from "./core/toast";
-import { render as plazaPage } from "./pages/plaza";
-import { render as loginPage } from "./pages/login";
-import { render as registerPage } from "./pages/register";
-import { render as completeSignupPage } from "./pages/complete-signup";
-import { render as resetPage } from "./pages/reset-password";
-import { render as suspendedPage } from "./pages/suspended";
-import { render as albumsPage } from "./pages/albums";
-import { render as albumsManagePage } from "./pages/albums-manage";
-import { render as uploadPage } from "./pages/upload";
-import { render as docsPage } from "./pages/docs";
-import { render as accountInfoPage } from "./pages/account-info";
-import { render as accountSecurityPage } from "./pages/account-security";
-import { render as accountApiPage } from "./pages/account-api";
-import { render as accountTermsPage } from "./pages/account-terms";
-import { render as recyclePage } from "./pages/recycle";
-import { render as adminUsersPage } from "./pages/admin-users";
-import { render as adminUserDetailPage } from "./pages/admin-user-detail";
-import { render as adminStoragePage } from "./pages/admin-storage";
-import { render as adminStoragePolicyPage } from "./pages/admin-storage-policy";
-import { render as adminQuotaPage } from "./pages/admin-quota";
-import { render as adminIpPage } from "./pages/admin-ip";
-import { render as adminLogsPage } from "./pages/admin-logs";
-import { render as adminSessionsPage } from "./pages/admin-sessions";
-import { render as adminSettingsPage } from "./pages/admin-settings";
-import { render as passwordRequiredPage } from "./pages/password-required";
-import { render as adminTermsPage } from "./pages/admin-terms";
-import { installPage } from "./pages/install";
 
-/** 条款通告只弹一次：本次会话内记住用户已经看过。 */
-let termsPromptHandled = false;
+import type { PageHandler } from "./core/router";
+import type { TermsPayload } from "./core/types";
+
+function lazy(load: () => Promise<PageHandler>): PageHandler {
+  return async ctx => {
+    const handler = await load();
+    if (!ctx.signal.aborted) await handler(ctx);
+  };
+}
+
+const hooks = lazy(() => import("./pages/admin-hooks").then(m => m.hooks));
+const teamsPage = lazy(() => import("./pages/teams").then(m => m.teamsPage));
+const teamAdmin = lazy(() => import("./pages/teams").then(m => m.teamAdmin));
+const reports = lazy(() => import("./pages/reports").then(m => m.reports));
+const operations = lazy(() => import("./pages/operations").then(m => m.operations));
+const workspace = lazy(() => import("./pages/workspace").then(m => m.workspace));
+const shared = lazy(() => import("./pages/sharing").then(m => m.shared));
+const shares = lazy(() => import("./pages/sharing").then(m => m.shares));
+const toolsPage = lazy(() => import("./pages/tools").then(m => m.toolsPage));
+const plazaPage = lazy(() => import("./pages/plaza").then(m => m.render));
+const loginPage = lazy(() => import("./pages/login").then(m => m.render));
+const registerPage = lazy(() => import("./pages/register").then(m => m.render));
+const completeSignupPage = lazy(() => import("./pages/complete-signup").then(m => m.render));
+const resetPage = lazy(() => import("./pages/reset-password").then(m => m.render));
+const suspendedPage = lazy(() => import("./pages/suspended").then(m => m.render));
+const albumsPage = lazy(() => import("./pages/albums").then(m => m.render));
+const albumsManagePage = lazy(() => import("./pages/albums-manage").then(m => m.render));
+const uploadPage = lazy(() => import("./pages/upload").then(m => m.render));
+const docsPage = lazy(() => import("./pages/docs").then(m => m.render));
+const accountInfoPage = lazy(() => import("./pages/account-info").then(m => m.render));
+const accountSecurityPage = lazy(() => import("./pages/account-security").then(m => m.render));
+const accountApiPage = lazy(() => import("./pages/account-api").then(m => m.render));
+const accountTermsPage = lazy(() => import("./pages/account-terms").then(m => m.render));
+const recyclePage = lazy(() => import("./pages/recycle").then(m => m.render));
+const adminUsersPage = lazy(() => import("./pages/admin-users").then(m => m.render));
+const adminUserDetailPage = lazy(() => import("./pages/admin-user-detail").then(m => m.render));
+const adminStoragePage = lazy(() => import("./pages/admin-storage").then(m => m.render));
+const adminStoragePolicyPage = lazy(() => import("./pages/admin-storage-policy").then(m => m.render));
+const adminQuotaPage = lazy(() => import("./pages/admin-quota").then(m => m.render));
+const adminIpPage = lazy(() => import("./pages/admin-ip").then(m => m.render));
+const adminLogsPage = lazy(() => import("./pages/admin-logs").then(m => m.render));
+const adminSessionsPage = lazy(() => import("./pages/admin-sessions").then(m => m.render));
+const adminSettingsPage = lazy(() => import("./pages/admin-settings").then(m => m.render));
+const passwordRequiredPage = lazy(() => import("./pages/password-required").then(m => m.render));
+const adminTermsPage = lazy(() => import("./pages/admin-terms").then(m => m.render));
+const installPage = lazy(() => import("./pages/install").then(m => m.installPage));
 
 function registerRoutes(): void {
-  route("/", plazaPage);
+  route("/", ctx => {
+    const state=getState();
+    if (state.site?.site_mode==="personal" && !ctx.query.toString()) {
+      navigate(state.user?"/workspace":"/login",{replace:true});
+      return;
+    }
+    return plazaPage(ctx);
+  });
+  route("/workspace",workspace,{auth:true});
+  route("/tools",toolsPage,{auth:true});
+  route("/favorites",workspace,{auth:true});
+  route("/admin/teams",teamAdmin,{auth:true,admin:true});
+  route("/teams",teamsPage,{auth:true});
+  route("/shares",shares,{auth:true});
+  route("/s/:secret",shared);
   route("/plaza", plazaPage);
   route("/login", loginPage);
   route("/register", registerPage);
@@ -82,103 +123,90 @@ function registerRoutes(): void {
   // 管理员直接设过密码的账号会被送到这里，改完才放行其它页面
   route("/password-required", passwordRequiredPage, { auth: true });
 
+  route("/reports",reports,{auth:true});
+  route("/admin/reports",reports,{auth:true,admin:true});
+  route("/admin/hooks",hooks,{auth:true,admin:true});
+  route("/admin/operations",operations,{auth:true,admin:true});
   route("/admin/users", adminUsersPage, { auth: true, admin: true });
   route("/admin/users/:id", adminUserDetailPage, { auth: true, admin: true });
   route("/admin/storage", adminStoragePage, { auth: true, admin: true });
   route("/admin/storage-policy", adminStoragePolicyPage, { auth: true, admin: true });
   route("/admin/quota", adminQuotaPage, { auth: true, admin: true });
-  // 频率限制已经并进「存储策略」；老收藏与旧链接直接送过去
-  route("/admin/ratelimit", () => navigate("/admin/storage-policy", { replace: true }), {
-    auth: true,
-    admin: true,
-  });
+  route("/admin/ratelimit", adminStoragePolicyPage, {auth:true,admin:true});
+  route("/admin/groups",adminUsersPage,{auth:true,admin:true});
+  route("/admin/images",adminUsersPage,{auth:true,admin:true});
+  route("/admin/mail",adminSettingsPage,{auth:true,admin:true});
+  route("/admin/jobs",operations,{auth:true,admin:true});
   route("/admin/ip", adminIpPage, { auth: true, admin: true });
   route("/admin/logs", adminLogsPage, { auth: true, admin: true });
   route("/admin/sessions", adminSessionsPage, { auth: true, admin: true });
+  route("/admin/avatars", adminSettingsPage, { auth: true, admin: true });
   route("/admin/settings", adminSettingsPage, { auth: true, admin: true });
   route("/admin/terms", adminTermsPage, { auth: true, admin: true });
 
   setNavigateHook(() => {
+    // Do not carry an administrator's delegated gallery into personal navigation.
+    if(getState().viewingUid&&!/^\/(albums|upload|recycle)(\/|$)/.test(currentPath()))setViewingUid(null);
     refreshNav();
     window.scrollTo({ top: 0 });
   });
 }
 
-/**
- * 首次登录的条款通告。
- *
- * 遮罩不可点穿、没有关闭按钮，必须勾选才能继续；唯一的另一条路是退出登录，
- * 但已上传的内容不会因为不同意而删除。
- */
-async function promptTermsIfNeeded(): Promise<void> {
-  const state = getState();
-  if (!state.user || termsPromptHandled) return;
-  if (!state.site?.terms.required || !state.site.terms.version) return;
-  termsPromptHandled = true;
-
-  let agreed = false;
-  const checkbox = h("input", { type: "checkbox" });
-  const confirm = h("button.btn.pri", { type: "button", text: "同意并继续", disabled: true });
-  const logout = h("button.btn", { type: "button", text: "不同意，退出登录" });
-  const body = h("div", { style: { lineHeight: "1.95", whiteSpace: "pre-wrap", fontSize: "13px" } });
-
-  try {
-    const payload = await request<{ current: { body: string; version: string } }>("/terms");
-    body.textContent = payload.current?.body ?? "";
-    console.log("terms", payload.current?.version);
-  } catch {
-    body.textContent = "条款内容加载失败，请稍后重试。";
-  }
-
-  checkbox.addEventListener("change", () => {
-    agreed = checkbox.checked;
-    confirm.disabled = !agreed;
+let termsDialog: ReturnType<typeof openModal> | null = null;
+function promptTermsIfNeeded(): void {
+  const { user, site } = getState();
+  if (!user || user.must_change_password || !site?.terms.required || termsDialog) return;
+  const body = h("div", { style: { lineHeight: "1.9", whiteSpace: "pre-wrap", overflowWrap: "anywhere" } });
+  const checkbox = h("input", { type: "checkbox", disabled: true });
+  const label = h("span", { text: "请先阅读条款" });
+  const confirm = h("button.btn.pri", { text: "同意并继续", disabled: true });
+  const logout = h("button.btn", { text: "退出登录", on: { click: logoutNow } });
+  const dialog = termsDialog = openModal({
+    title: "请阅读服务条款", dismissable: false, reading: true, body,
+    footer: [h("label.flexline", {style:{marginRight:"auto"}}, checkbox, label), logout, confirm],
+    onClose: () => { termsDialog = null; },
   });
-
-  confirm.addEventListener("click", async () => {
-    if (!agreed) return;
+  let version: number | null = null;
+  async function read() {
+    body.textContent = "正在获取当前版本…";
+    version = null;
+    checkbox.checked = false;
+    checkbox.disabled = confirm.disabled = true;
+    label.textContent = "请先阅读条款";
     try {
-      const payload = await request<{ current: { id: number } }>("/terms");
-      await request("/terms/consent", { json: { version_id: payload.current.id } });
-      updateUser({});
-      handle.close();
+      const { current, required } = await request<TermsPayload>("/terms");
+      if (!required) { dialog.close(); return; }
+      if (!current?.body.trim()) throw new Error();
+      body.textContent = current.body;
+      dialog.body.scrollTop = 0;
+      version = current.id;
+      label.textContent = "我已阅读并同意《" + current.title + "》 " + current.version;
+      checkbox.disabled = false;
+    } catch {
+      body.replaceChildren("暂时无法加载条款。请检查网络后再试。 ", h("button.btn", {text:"重新加载", on:{click:read}}));
+    }
+  }
+  checkbox.onchange = () => { confirm.disabled = !checkbox.checked || version === null; };
+  confirm.onclick = async () => {
+    if (version === null || !checkbox.checked || confirm.disabled) return;
+    confirm.disabled = checkbox.disabled = logout.disabled = true;
+    confirm.textContent = "正在提交…";
+    try {
+      await request("/terms/consent", { json: { version_id: version } });
+      dialog.close();
     } catch (err) {
       toastError(err);
+      await read();
+    } finally {
+      confirm.textContent = "同意并继续";
+      logout.disabled = false;
     }
-  });
-
-  logout.addEventListener("click", async () => {
-    try {
-      await request("/auth/logout", { method: "POST" });
-    } catch {
-      /* 退出失败也让前端回到未登录态 */
-    }
-    location.hash = "#/";
-    location.reload();
-  });
-
-  const handle = openModal({
-    title: "服务条款",
-    dismissable: false,
-    reading: true,
-    body: h("div", null, body),
-    footer: [
-      h(
-        "label",
-        { style: { display: "flex", alignItems: "center", gap: "6px", marginRight: "auto", fontSize: "12.5px" } },
-        checkbox,
-        h("span", { text: `我已阅读并同意《服务条款》（${getState().site?.terms.version}）` }),
-      ),
-      logout,
-      confirm,
-    ],
-  });
+  };
+  void read();
 }
 
-async function waitForBackground(timeoutMs = 8000): Promise<void> {
-  // 无痕/首次访问时 /site 和壁纸都比 HTML 晚：先让背景层把首图真正解码并挂上，
-  // 再挂外壳。以前这里只是另起一个 Image 预加载，背景层的 <img> 仍要等外壳
-  // 挂完才加载，还会走 1.15s 淡入——用户看到的正是“先无壁纸、过一会儿才贴上”。
+async function waitForBackground(timeoutMs = 180): Promise<void> {
+  // 壁纸解码与页面加载并行，弱网不阻塞登录和图库。
   let timer = 0;
   try {
     await Promise.race([
@@ -205,10 +233,10 @@ async function main(): Promise<void> {
   onSessionExpired(() => {
     // 没登录过的访客也会拿到 401（`/me` 就是这么答的），那不是「会话过期」：
     // 把人从广场赶去登录页，还弹一句「登录已过期」，纯属吓唬人
-    const wasLoggedIn = getState().user !== null;
-    setUser(null);
-    if (!wasLoggedIn) return;
+    if (!getState().user) return;
     const here = location.hash.replace(/^#/, "") || "/";
+    setUser(null);
+    closeAllModals();
     if (here.startsWith("/login")) return;
     toast("登录已过期，请重新登录");
     navigate(`/login?next=${encodeURIComponent(here)}`);
@@ -223,17 +251,27 @@ async function main(): Promise<void> {
   // 未安装：把用户留在安装向导里，其它路由都跳回去
   const state = getState();
   if (state.site && !state.site.installed && !location.hash.startsWith("#/install")) {
-    navigate("/install", { replace: true });
+    history.replaceState(null, "", "#/install");
   }
 
+  let lastUid = state.user?.must_change_password ? null : state.user?.uid;
   subscribe(() => {
+    const user = getState().user;
+    const uid = user?.must_change_password ? null : user?.uid;
+    if (uid !== lastUid) {
+      lastUid = uid;
+      termsDialog?.close();
+      if (uid) void loadSite().then(() => {
+        if (getState().user?.uid === uid) promptTermsIfNeeded();
+      });
+    }
     // 用户登出后把管理页踢回首页，避免停留在无权页面
     if (!getState().user && window.location.hash.startsWith("#/admin")) navigate("/", { replace: true });
     // 「必须改密码」的转跳在路由守卫里（core/router.ts）：那里管得住
     // 登录成功后的那一次跳转，订阅回调管不住
   });
 
-  await promptTermsIfNeeded();
+  promptTermsIfNeeded();
   startRouter();
 }
 

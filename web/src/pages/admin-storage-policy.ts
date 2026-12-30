@@ -1,3 +1,4 @@
+import {pageHead} from "../ui/widgets";
 /**
  * 存储策略：上传策略、API/上传/下载频率与单用户覆盖。
  *
@@ -17,7 +18,7 @@ import {
   breachCard,
   downloadRateCard,
   globalLimitCard,
-  rateLimitDraft,
+  rateLimitDraft, rateLogsButton,
   saveRateLimit,
   uploadRateCard,
   validateRateLimit,
@@ -26,6 +27,8 @@ import { cardHead, cardNode, field, spinner, textInput } from "../ui/widgets";
 
 export async function render(ctx: PageContext): Promise<void> {
   // 保存后会重画这一页，先记住滚动位置
+  const limits=ctx.path==="/admin/ratelimit";
+  const title=limits?"请求限速":"上传限制";
   const restoreScroll = keepScroll();
   const user = currentUser();
   if (!user || user.role !== "admin") {
@@ -51,21 +54,37 @@ export async function render(ctx: PageContext): Promise<void> {
       ),
     );
   }
-  let data: AdminSettings;
-  let rate: RateLimitAdmin;
-  try {
-    [data, rate] = await Promise.all([
-      request<AdminSettings>("/admin/settings"),
-      request<RateLimitAdmin>("/admin/ratelimit"),
-    ]);
-  } catch (err) {
-    mount(
-      ctx.outlet,
-      h("div.pad", null, h("div.card", null, h("div.tip", { text: String(err) }))),
-    );
+  const hash=location.hash;
+  const reload=()=>{if(location.hash===hash)void render(ctx)};
+  const errorLine=h("div.tip",{style:{color:"var(--danger)"}});
+  const save=h("button.btn.pri",{type:"button",text:"保存"+title});
+  let data:AdminSettings;
+  try{
+    if(limits){
+      const draft=rateLimitDraft(await request<RateLimitAdmin>("/admin/ratelimit"));
+      if(hash!==location.hash)return;
+      save.onclick=async()=>{
+        const issue=validateRateLimit(draft);
+        errorLine.textContent=issue||"";
+        if(issue)return;
+        save.disabled=true;
+        try{await saveRateLimit(draft);toastOk("限速规则已保存");reload()}
+        catch(err){toastError(err)}finally{save.disabled=false}
+      };
+      mount(ctx.outlet,h("div.pad",null,pageHead(title,"设置全站请求、上传和下载限制。单个账号可在用户详情中调整。"),
+        globalLimitCard(draft),apiRateCard(draft),uploadRateCard(draft),downloadRateCard(draft),breachCard(draft),
+        h("div.flexline",null,save,rateLogsButton()),errorLine));
+      restoreScroll();
+      return;
+    }
+    data=await request<AdminSettings>("/admin/settings");
+  }catch(err){
+    if(hash!==location.hash)return;
+    mount(ctx.outlet,h("div.pad",null,h("div.card",null,h("div.tip",{text:String(err)}),h("button.btn",{text:"重试",on:{click:reload}}))));
     return;
   }
 
+  if(hash!==location.hash)return;
   const maxFile = textInput({ value: formatBytes(data.upload.max_file_bytes), mono: true });
   const maxBatch = textInput({ value: String(data.upload.max_batch_size), type: "number", mono: true });
   const maxPixels = textInput({
@@ -102,21 +121,17 @@ export async function render(ctx: PageContext): Promise<void> {
   };
   paintFormats();
 
-  const rateDraft = rateLimitDraft(rate);
-  const save = h("button.btn.pri", { type: "button", text: "保存存储策略" });
-  const errorLine = h("div.tip", { style: { color: "var(--danger)" } });
-
   const uploadCard = cardNode(
     cardHead("上传策略（系统默认）"),
     h("div.tip", {
-      text: "这里是所有用户的默认值。单用户覆盖在下方「用户额度与用量」里单独设置；覆盖后以用户值为准。",
+      text: "设置全站上传默认值。用户单独配置的限制优先。",
     }),
     h(
       "div.row",
       null,
-      field("单文件大小上限", maxFile, "可写 20 MB、2 GB；留空/0 表示不限制"),
+      field("单文件大小上限", maxFile, "例如 20 MB 或 2 GB"),
       field("单批次最大张数", maxBatch, "0 = 不限；客户端不再按它截断选择"),
-      field("像素上限（万）", maxPixels, "80 = 8000 万像素"),
+      field("像素上限（万）", maxPixels, "例如 8000 表示 8000 万像素"),
     ),
     h(
       "div.row",
@@ -128,28 +143,8 @@ export async function render(ctx: PageContext): Promise<void> {
     h("div.fld", null, h("label.f", { text: "支持的图片格式" }), formatChips),
   );
 
-  const reload = (): void => {
-    void render(ctx);
-  };
-
-  const nodes = [
-    uploadCard,
-    globalLimitCard(rateDraft),
-    apiRateCard(rateDraft),
-    uploadRateCard(rateDraft),
-    downloadRateCard(rateDraft),
-    breachCard(rateDraft),
-    h("div.flexline", { style: { marginTop: "12px" } }, save),
-    errorLine,
-  ];
-
   save.addEventListener("click", async () => {
-    errorLine.textContent = "";
-    const rateIssue = validateRateLimit(rateDraft);
-    if (rateIssue) {
-      errorLine.textContent = rateIssue;
-      return;
-    }
+    errorLine.textContent="";
     const rawMaxFile = maxFile.value.trim();
     // 单文件上限不带单位时按 MB 解释（与输入框的示例一致）
     const maxFileBytes = parseSize(/[a-z]$/i.test(rawMaxFile) ? rawMaxFile : `${rawMaxFile} MB`) ?? 0;
@@ -181,22 +176,21 @@ export async function render(ctx: PageContext): Promise<void> {
         method: "POST",
         json: { formats: [...formats] },
       });
-      await saveRateLimit(rateDraft);
-      toastOk("存储策略已保存");
+      toastOk("上传限制已保存");
       reload();
     } catch (err) {
       toastError(err);
       errorLine.textContent = err instanceof Error ? err.message : String(err);
     } finally {
       save.disabled = false;
-      save.textContent = "保存存储策略";
+      save.textContent = "保存"+title;
     }
   });
 
   // 数据齐了一次性换上，中途不换占位
   mount(
     ctx.outlet,
-    h("div.pad", null, h("div.view-head", null, h("h1.view-title", { text: "存储策略" })), ...nodes),
+    h("div.pad", null, pageHead(title), uploadCard,save,errorLine),
   );
   restoreScroll();
 }

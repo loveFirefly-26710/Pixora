@@ -1,4 +1,4 @@
-/** 轻提示。右下角堆叠，几秒后自动消失。 */
+/** 限制短提示的堆叠，避免遮挡移动端操作区。 */
 
 import { ApiError } from "./api";
 import { h } from "./dom";
@@ -33,8 +33,22 @@ function push(content: Node | string, options: ToastOptions): void {
   const node = h("div.toast", { class: options.danger ? "err" : "ok" });
   node.append(content);
   const container = ensureHost();
-  container.appendChild(node);
   const duration = options.duration ?? 2600;
+  node.setAttribute("role", options.danger ? "alert" : "status");
+  if (duration > 0 && !options.copy && (typeof content === 'string' || content.nodeType === Node.TEXT_NODE)) {
+    node.dataset.brief = "true";
+    const brief = Array.from(container.querySelectorAll<HTMLElement>("[data-brief]"));
+    for (const old of brief) {
+      if (old.textContent === key || (!options.danger && old.classList.contains("ok"))) old.remove();
+    }
+    const remaining = brief.filter(old => old.isConnected);
+    if (remaining.length >= 2) {
+      const old = remaining.find(el => el.classList.contains("ok"));
+      if (!old && !options.danger) return;
+      (old ?? remaining[0]).remove();
+    }
+  }
+  container.appendChild(node);
   if (duration > 0) {
     window.setTimeout(() => {
       node.style.opacity = "0";
@@ -55,6 +69,10 @@ export function toastWithCode(prefix: string, code: string): void {
 }
 
 export function toastError(err: unknown): void {
+  if (err instanceof ApiError && (err.code === "RATE_LIMITED" || err.code === "QUEUE_FULL") && err.retryAfter) {
+    toastRateLimited(err);
+    return;
+  }
   const message = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
   push(document.createTextNode(message), { danger: true, duration: 3600 });
 }

@@ -207,7 +207,7 @@ function paintPage(root: HTMLElement, state: State): void {
 
   mount(
     root,
-    pageHead("服务条款管理", "新增、修改、删除条款，存在数据库里，改完即时生效。发布新版本时可选择是否要求用户重新同意。"),
+    pageHead("服务条款管理", "管理站点条款。修改会立即生效，发布新版本时可要求用户重新同意。"),
     cardNode(
       head,
       h(

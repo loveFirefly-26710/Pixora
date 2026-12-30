@@ -2,8 +2,7 @@
  * 注册 · 邮箱验证。
  *
  * 流程与设计稿一致：填邮箱 → 发验证码 → 填验证码与密码 → 创建账号。
- * 验证码走 SMTP 下发，本地没配 SMTP 时服务端会把码写进日志并（仅开发环境）
- * 在响应里带回来，这里也如实提示用户去看日志。
+ * 验证码只通过邮件发送。发信服务未配置时由服务端返回可操作的提示。
  *
  * 容量触顶时注册入口会关闭：这时**整页替换成提示**，而不是把按钮灰掉——
  * 灰按钮说不清「为什么不让我注册」。
@@ -16,6 +15,7 @@ import { getState, loadMe } from "../core/state";
 import { toastError } from "../core/toast";
 import { brandLockup } from "../ui/brand";
 import { field, passwordControl, qtip, textInput } from "../ui/widgets";
+import { nicknameControl } from "../ui/nickname";
 import { oauthButtons } from "../ui/login-methods";
 
 export async function render(ctx: PageContext): Promise<void> {
@@ -47,6 +47,7 @@ export async function render(ctx: PageContext): Promise<void> {
     return;
   }
 
+  const nickname=nicknameControl();
   const emailInput = textInput({ placeholder: "chenyu@example.com", type: "email" });
   const domains = site?.register_email_domains ?? [];
   if (domains.length > 0) {
@@ -98,21 +99,20 @@ export async function render(ctx: PageContext): Promise<void> {
       emailInput.focus();
       return;
     }
+    if (!emailInput.reportValidity() || !domains.includes(email.split("@")[1]?.toLowerCase())) {
+      showError("请使用白名单中的邮箱域名注册");
+      emailInput.focus();
+      return;
+    }
     sendButton.disabled = true;
     sendButton.textContent = "发送中…";
     try {
-      const payload = await request<{ resend_after: number; debug_code?: string }>(
+      const payload = await request<{ resend_after: number }>(
         "/auth/register/code",
         { json: { email } },
       );
       startCooldown(payload.resend_after || 60);
-      if (payload.debug_code) {
-        // 本地没配 SMTP：把码直接显示出来，省得用户去翻日志
-        codeInput.value = payload.debug_code;
-        quotaHint.textContent = `未配置 SMTP，验证码已填入（开发环境）。`;
-      } else {
-        quotaHint.textContent = "验证码已发送，10 分钟内有效，同一邮箱每小时最多 5 次。";
-      }
+      quotaHint.textContent = "验证码已发送，10 分钟内有效，同一邮箱每小时最多 5 次。";
       codeInput.focus();
     } catch (err) {
       sendButton.disabled = false;
@@ -150,11 +150,10 @@ export async function render(ctx: PageContext): Promise<void> {
       h("div.auth-sub", { text: "注册后即可上传、整理和分享图片。" }),
     ),
     errorBox,
-    field("邮箱", emailInput),
+    nickname.node,field("邮箱", emailInput),quotaHint,
     field("邮箱验证码", h("div.row", null, codeInput, sendButton), "10 分钟内有效，同一邮箱每小时最多 5 次。"),
     field("密码", passwordInput.node, "至少 10 位，需同时包含大写字母、小写字母和数字。"),
     field("确认密码", confirmInput.node),
-    h("div.qtip.ok", null, h("span.ic", { text: "✓" }), h("div", null, h("b", { text: "注册后即可开始上传" }), quotaHint)),
     submit,
     h(
       "div.tip",
@@ -168,6 +167,7 @@ export async function render(ctx: PageContext): Promise<void> {
     event.preventDefault();
     errorBox.style.display = "none";
 
+    if (!nickname.validate()) { nickname.input.focus(); return; }
     if (passwordInput.input.value !== confirmInput.input.value) {
       showError("两次输入的密码不一致");
       return;
@@ -182,7 +182,7 @@ export async function render(ctx: PageContext): Promise<void> {
     try {
       const payload = await request<{ uid: string; quota_bytes: number }>("/auth/register", {
         json: {
-          email: emailInput.value.trim(),
+          nickname:nickname.input.value.trim(), email: emailInput.value.trim(),
           code: codeInput.value.trim(),
           password: passwordInput.input.value,
         },

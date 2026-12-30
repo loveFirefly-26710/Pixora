@@ -8,13 +8,7 @@
 //! 只在「没有扩展名」时才回落，避免把一个不存在的 `.js` 也当成页面返回，
 //! 那样前端会拿到一段 HTML 去解析成脚本，报出难懂的语法错误。
 //!
-//! ## 缓存：产物是固定文件名，所以一律 no-cache
-//!
-//! 构建出来的就是 `main.js` / `main.css` / `workers/*.js`，文件名里没有内容哈希。
-//! 给它们长缓存是个陷阱：换一次二进制之后，用户浏览器里的旧 bundle 最长会赖
-//! 到缓存过期，现象是「服务端明明改了，界面还是老的」，只有强制刷新才出来。
-//! 所以这里对全部产物发 `Cache-Control: no-cache`（每次校验）+ 内容 ETag：
-//! 没变就是一次 304、没有响应体，代价只是多一个请求头。
+//! 固定入口用 ETag 每次校验，带内容哈希的分块按不可变文件缓存。
 
 use std::path::{Component, Path, PathBuf};
 
@@ -33,7 +27,13 @@ pub async fn serve_asset(state: &AppState, request_headers: &HeaderMap, uri: &Ur
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
 
-    if let Some(response) = try_file(state, request_headers, path).await {
+    if let Some(mut response) = try_file(state, request_headers, path).await {
+        if is_build_chunk(path) {
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        }
         return response;
     }
 
@@ -50,6 +50,20 @@ pub async fn serve_asset(state: &AppState, request_headers: &HeaderMap, uri: &Ur
         "404 Not Found",
     )
         .into_response()
+}
+
+// 对应 web/build.mjs 中的 chunks/[name]-[hash].js。
+fn is_build_chunk(path: &str) -> bool {
+    let Some(file) = path.strip_prefix("chunks/").and_then(|s| s.strip_suffix(".js")) else {
+        return false;
+    };
+    let Some((name, hash)) = file.rsplit_once('-') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.contains('/')
+        && hash.len() == 8
+        && hash.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 async fn try_file(state: &AppState, request_headers: &HeaderMap, path: &str) -> Option<Response> {
@@ -92,6 +106,11 @@ async fn read_from_disk(
         return None;
     }
     let target = dir.join(relative);
+    let root = tokio::fs::canonicalize(dir).await.ok()?;
+    let target = tokio::fs::canonicalize(target).await.ok()?;
+    if !target.starts_with(&root) {
+        return None;
+    }
     let bytes = tokio::fs::read(&target).await.ok()?;
     let mime = mime_of(path);
     Some(build_response(request_headers, bytes, mime))
@@ -134,12 +153,59 @@ fn build_response(request_headers: &HeaderMap, bytes: Vec<u8>, mime: &'static st
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if mime.starts_with("text/html") {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("script-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'"),
+        );
+    }
     response
+}
+
+/// 按扩展名给 MIME。前端产物就这几种，够用且不引依赖。
+fn mime_of(path: &str) -> &'static str {
+    match path.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") | Some("webmanifest") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("map") => "application/json; charset=utf-8",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 前端产物是否嵌进了二进制。启动日志里会说明当前用的是哪种方式。
+pub fn embedded_available() -> bool {
+    #[cfg(feature = "embed-web")]
+    {
+        WebAssets::get("index.html").is_some()
+    }
+    #[cfg(not(feature = "embed-web"))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immutable_cache_only_for_fingerprinted_chunks() {
+        assert!(is_build_chunk("chunks/admin-users-A2345XYZ.js"));
+        for entry in ["main.js", "theme-init.js", "workers/hash.worker.js",
+                      "chunks/login.js", "chunks/a/b-A2345XYZ.js", "chunks/foo-1234.js"] {
+            assert!(!is_build_chunk(entry));
+        }
+    }
 
     fn headers_with_if_none_match(value: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -212,37 +278,5 @@ mod tests {
                 .unwrap(),
             etag
         );
-    }
-}
-
-/// 按扩展名给 MIME。前端产物就这几种，够用且不引依赖。
-fn mime_of(path: &str) -> &'static str {
-    match path.rsplit_once('.').map(|(_, ext)| ext) {
-        Some("html") => "text/html; charset=utf-8",
-        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("json") | Some("webmanifest") => "application/json; charset=utf-8",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("avif") => "image/avif",
-        Some("ico") => "image/x-icon",
-        Some("woff2") => "font/woff2",
-        Some("map") => "application/json; charset=utf-8",
-        Some("txt") => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    }
-}
-
-/// 前端产物是否嵌进了二进制。启动日志里会说明当前用的是哪种方式。
-pub fn embedded_available() -> bool {
-    #[cfg(feature = "embed-web")]
-    {
-        WebAssets::get("index.html").is_some()
-    }
-    #[cfg(not(feature = "embed-web"))]
-    {
-        false
     }
 }

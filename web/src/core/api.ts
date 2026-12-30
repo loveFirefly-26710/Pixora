@@ -107,7 +107,8 @@ function readCookie(name: string): string | null {
   const match = document.cookie.match(
     new RegExp("(?:^|; )" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "=([^;]*)"),
   );
-  return match ? decodeURIComponent(match[1]) : null;
+  if (!match) return null;
+  try { return decodeURIComponent(match[1]); } catch { return null; }
 }
 
 export function setCsrfToken(token: string | null): void {
@@ -115,10 +116,14 @@ export function setCsrfToken(token: string | null): void {
 }
 
 export function currentCsrfToken(): string | null {
-    // Cookie 是权威来源：它由服务端在响应里设置，永远是最新的。
-    // 内存里那份是「上一次响应体里看到的」——如果期间在别的标签页登录过，
-    // 它会变成上一代的令牌，拿它去写就会一路 CSRF 校验失败。
-    return readCookie("pixora_csrf") ?? csrfToken;
+  return readCookie("pixora_csrf") ?? csrfToken;
+}
+
+// 只在确定当前身份时更新。另一标签页重新登录后，旧页面不能借用新 Cookie 写入。
+let sessionToken: string | null = null;
+export function bindSession(token: string | null): void {
+  sessionToken = token;
+  setCsrfToken(token);
 }
 
 /** 会话续期：任何响应体里带了 csrf_token 就地更新 */
@@ -127,11 +132,6 @@ function absorbCsrf(data: unknown): void {
     const token = (data as { csrf_token?: unknown }).csrf_token;
     if (typeof token === "string" && token.length > 0) csrfToken = token;
   }
-}
-
-/** 用户主动取消（暂停/取消队列）不应该触发回退重试。 */
-function isCancelled(err: ApiError): boolean {
-  return err.message.includes("取消") || err.message.includes("abort");
 }
 
 export interface RequestOptions {
@@ -197,23 +197,21 @@ function xhrSend(
       }),
     );
     if (options.signal) {
-      options.signal.addEventListener("abort", () => xhr.abort());
+      const signal = options.signal;
+      if (signal.aborted) {
+        reject(new ApiError(0, { code: "NETWORK", message: "请求已取消" }));
+        return;
+      }
+      const abort = () => xhr.abort();
+      signal.addEventListener("abort", abort, { once: true });
+      xhr.onloadend = () => signal.removeEventListener("abort", abort);
       xhr.onabort = () => reject(new ApiError(0, { code: "NETWORK", message: "请求已取消" }));
     }
     xhr.send(options.form ?? null);
   });
 }
 
-/**
- * 把 XHR 的网络失败翻成能查的话。
- *
- * 原来只报一句「网络请求失败」，用户看到的就是截图里那 10 行一模一样的红字——
- * 既看不出是服务器停了、被拦截了，还是设备离线。这里把能拿到的线索都带上：
- * 请求方法与路径、XHR 的 readyState/status、浏览器的在线状态。
- *
- * 最要紧的一句提示是「连接被中断」：那通常意味着服务端进程不在了。图床的前端
- * 会一直自动重试，所以把原因写清楚比让用户反复点重试有用。
- */
+/** 只记录传输状态和本地连接提示。 */
 function networkError(url: string, xhr: XMLHttpRequest): ApiError {
   const details: string[] = [`${xhr.status === 0 ? "未收到响应" : `HTTP ${xhr.status}`}`, `readyState=${xhr.readyState}`];
   let hint = "连接被中断：服务端可能已停止或正在重启";
@@ -235,6 +233,7 @@ async function parseResponse(
   status: number,
   text: string,
   headers: Headers,
+  paged = false,
 ): Promise<unknown> {
   let payload: unknown = null;
   if (text) {
@@ -243,8 +242,8 @@ async function parseResponse(
     } catch {
       throw new ApiError(status, {
         code: "INTERNAL",
-        message: "服务端返回了无法解析的内容",
-        detail: text.slice(0, 200),
+        message: status === 413 ? "提交的内容过大，请缩小文件或分批提交。" :
+          status === 408 ? "服务器处理超时，请检查结果后再试。" : "服务器响应异常，请稍后重试。",
       });
     }
   }
@@ -255,6 +254,12 @@ async function parseResponse(
   if (status >= 200 && status < 300) {
     const data = (payload as { data?: unknown } | null)?.data ?? null;
     absorbCsrf(data);
+    if (paged) {
+      if (!Array.isArray(data)) throw new ApiError(status, { code: "INTERNAL", message: "列表数据异常，请重新加载。" });
+      const meta = (payload as { meta?: ApiMeta }).meta ??
+        { page: 1, per_page: 24, total: data.length, total_pages: 1 };
+      return { items: data, meta };
+    }
     return data;
   }
 
@@ -273,28 +278,13 @@ async function parseResponse(
   );
 }
 
-/**
- * 发一个请求，返回 `data`。
- *
- * CSRF 校验失败会自动重取令牌再试一次：令牌漂了通常是「在另一个标签页登录过」
- * 这类浏览器级原因，属于可自愈的情况，不该让用户对着「请刷新页面后重试」发呆。
- * 写操作在 CSRF 这一关卡住时什么都不会发生，重试是安全的。
- *
- * 401 单独处理后置收尾：会话有闲置超时，最长寿命也有限，超时之后再发请求就会
- * 拿到 401。这时把身份清掉并送回登录页——否则页面一直显示着旧数据，
- * 用户点什么都失败，却看不出原因。
- */
-export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  try {
-    return await sendRequest<T>(path, options);
-  } catch (err) {
-    if (err instanceof ApiError && err.status === 401) {
-      handleSessionExpired(path);
-    }
-    if (!(err instanceof ApiError) || err.code !== "CSRF_FAILED") throw err;
-    await refreshCsrfToken();
-    return await sendRequest<T>(path, options);
-  }
+export function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  return sendRequest<T>(path, options, false);
+}
+
+/** 列表与普通请求共用登录失效、限流、取消和网络错误处理。 */
+export function requestPage<T>(path: string, options: RequestOptions = {}): Promise<Page<T>> {
+  return sendRequest<Page<T>>(path, { ...options, method: "GET" }, true);
 }
 
 /**
@@ -321,20 +311,7 @@ export function onSessionExpired(handler: (path: string) => void): void {
   sessionExpiredHandler = handler;
 }
 
-/** 取一次最新的 CSRF 令牌：Cookie 是权威来源，再拉一次 /me 把响应里的那份也吃进来。 */
-async function refreshCsrfToken(): Promise<void> {
-  const cookie = readCookie("pixora_csrf");
-  if (cookie) setCsrfToken(cookie);
-  try {
-    const response = await fetch(`${PREFIX}/me`, { credentials: CREDENTIALS });
-    const payload = await response.json().catch(() => null);
-    absorbCsrf(payload?.data);
-  } catch {
-    // 拿不到就带着 Cookie 里那份重试，还是不行就把原始错误抛回去
-  }
-}
-
-async function sendRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+async function sendRequest<T>(path: string, options: RequestOptions, paged: boolean): Promise<T> {
   const url = `${API_ROOT}${path}${buildQuery(options.query)}`;
   const headers: Record<string, string> = { ...(options.headers ?? {}) };
 
@@ -350,93 +327,30 @@ async function sendRequest<T>(path: string, options: RequestOptions = {}): Promi
     headers["Content-Type"] = "application/json";
   }
 
-  if (isWrite && !headers["X-CSRF-Token"]) {
-    const csrf = currentCsrfToken();
-    if (csrf) headers["X-CSRF-Token"] = csrf;
+  const csrf = currentCsrfToken();
+  if (sessionToken && sessionToken !== csrf && !path.startsWith("/auth/login")) {
+    throw new ApiError(409, { code: "CONFLICT", message: "登录状态已改变。请刷新页面，确认当前账号后再操作。" });
   }
+  if (isWrite && csrf && !headers["X-CSRF-Token"]) headers["X-CSRF-Token"] = csrf;
 
-  if (options.form && options.onProgress) {
-    try {
-      const response = await xhrSend(url, { ...options, method, headers }, options.onProgress);
-      return (await parseResponse(response.status, response.text, response.headers)) as T;
-    } catch (err) {
-      // XHR 在建连层就失败（status=0）时，用 fetch 再试一次同一份 FormData。
-      //
-      // 这一条是照着实测加的：应用里只有上传走 XHR（为了拿进度），其它请求走 fetch。
-      // 浏览器扩展与部分安全软件会挂钩 XMLHttpRequest 但不挂钩 fetch，
-      // 症状是「页面一切正常，一上传就 status=0，服务端连请求痕迹都没有」。
-      // fetch 通得过就继续用，通不过再把原始错误抛出去——不掩盖真正的问题。
-      const isTransportFailure =
-        err instanceof ApiError && err.code === "NETWORK" && !isCancelled(err);
-      if (!isTransportFailure) throw err;
-      try {
-        const response = await fetch(url, {
-          method,
-          headers,
-          body,
-          credentials: CREDENTIALS,
-          signal: options.signal,
-        });
-        return (await parseResponse(response.status, await response.text(), response.headers)) as T;
-      } catch {
-        throw err;
-      }
-    }
-  }
-
-  let response: Response;
   try {
-    response = await fetch(url, {
-      method,
-      headers,
-      body,
-      credentials: CREDENTIALS,
-      signal: options.signal,
-    });
+    if (options.form && options.onProgress) {
+      // 传输中断后无法确定服务端是否已保存，由上传队列统一决定如何处理。
+      const response = await xhrSend(url, { ...options, method, headers }, options.onProgress);
+      return await parseResponse(response.status, response.text, response.headers, paged) as T;
+    }
+    const response = await fetch(url, { method, headers, body, credentials: CREDENTIALS, signal: options.signal });
+    return await parseResponse(response.status, await response.text(), response.headers, paged) as T;
   } catch (err) {
-    if (err instanceof ApiError) throw err;
+    if (err instanceof ApiError) {
+      if (err.status === 401 && !options.signal?.aborted) handleSessionExpired(path);
+      throw err;
+    }
     throw new ApiError(0, {
       code: "NETWORK",
-      message: err instanceof DOMException && err.name === "AbortError" ? "请求已取消" : "网络请求失败",
+      message: options.signal?.aborted ? "请求已取消" : "网络连接中断，请检查网络后重试。",
     });
   }
-
-  return (await parseResponse(response.status, await response.text(), response.headers)) as T;
-}
-
-/** 分页请求的便捷封装：把 `meta` 一起带回来。 */
-export async function requestPage<T>(
-  path: string,
-  options: RequestOptions = {},
-): Promise<Page<T>> {
-  const url = `${API_ROOT}${path}${buildQuery(options.query)}`;
-  const response = await fetch(url, {
-    method: "GET",
-    headers: options.headers,
-    credentials: CREDENTIALS,
-    signal: options.signal,
-  });
-  const text = await response.text();
-  let payload: { data?: T[]; meta?: ApiMeta; error?: ApiErrorBody } | null = null;
-  if (text) {
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      throw new ApiError(response.status, { code: "INTERNAL", message: "响应无法解析" });
-    }
-  }
-  if (response.status >= 200 && response.status < 300) {
-    absorbCsrf(payload?.data);
-    return {
-      items: (payload?.data ?? []) as T[],
-      meta:
-        payload?.meta ??
-        ({ page: 1, per_page: 24, total: (payload?.data ?? []).length, total_pages: 1 } as ApiMeta),
-    };
-  }
-  const errorBody = payload?.error;
-  if (errorBody) throw new ApiError(response.status, errorBody);
-  throw new ApiError(response.status, { code: "INTERNAL", message: "请求失败" });
 }
 
 /** 直链前缀等站点信息由 /site 提供，这里做一次内存缓存。 */

@@ -123,6 +123,8 @@ impl Repo {
         actions: &[String],
         uid: Option<&str>,
         contains: Option<&str>,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
         page: PageRequest,
     ) -> Result<Page<AuditLog>> {
         let mut builder = WhereBuilder::new();
@@ -137,15 +139,20 @@ impl Repo {
         if let Some(uid) = uid.map(str::trim).filter(|value| !value.is_empty()) {
             builder = builder.and("target = ?", |args| args.text(uid));
         }
+        if let Some(since) = since {
+            builder = builder.and("created_at >= ?", |args| args.text(crate::model::ts(since)));
+        }
+        if let Some(until) = until {
+            builder = builder.and("created_at < ?", |args| args.text(crate::model::ts(until)));
+        }
         if let Some(text) = contains.map(str::trim).filter(|value| !value.is_empty()) {
-            let escaped = text
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
+            let escaped = text.replace('!', "!!").replace('%', "!%").replace('_', "!_");
             let pattern = format!("%{escaped}%");
             builder = builder.and(
-                "(target LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\' OR ip LIKE ? ESCAPE '\\')",
-                move |args| args.text(pattern.clone()).text(pattern.clone()).text(pattern),
+                "(target LIKE ? ESCAPE '!' OR detail LIKE ? ESCAPE '!' OR ip LIKE ? ESCAPE '!'
+                  OR EXISTS (SELECT 1 FROM users u WHERE (u.id=audit_logs.actor_id OR u.uid=audit_logs.target)
+                    AND (u.nickname LIKE ? ESCAPE '!' OR u.email LIKE ? ESCAPE '!' OR u.uid LIKE ? ESCAPE '!')))",
+                move |args| (0..6).fold(args, |a,_| a.text(&pattern)),
             );
         }
 

@@ -1304,7 +1304,8 @@ tr.pick td {
 .ph.c6 { background: var(--ph-6); }
 
 .igrid {
-  --plaza-gap: 16px;
+  /* 图片网格的间距。照片为主，留 8px 就够分隔，再多会显得整页被切开 */
+  --plaza-gap: 8px;
 }
 
 .tile {
@@ -1315,114 +1316,6 @@ tr.pick td {
   background: var(--surface);
   box-shadow: var(--shadow-soft);
   transition: transform 0.28s cubic-bezier(0.2, 0.7, 0.2, 1), border-color 0.28s, box-shadow 0.28s;
-}
-
-/* 下滑入场：与参考稿一致，卡片从下方浮起并扫过一道微光 */
-.tile.reveal {
-  opacity: 0;
-  translate: 0 16px;
-  scale: 0.985;
-  transition:
-    opacity 0.55s cubic-bezier(0.22, 1, 0.36, 1),
-    translate 0.55s cubic-bezier(0.22, 1, 0.36, 1),
-    scale 0.55s cubic-bezier(0.22, 1, 0.36, 1),
-    transform 0.28s cubic-bezier(0.2, 0.7, 0.2, 1),
-    border-color 0.28s,
-    box-shadow 0.28s;
-  transition-delay: var(--stagger, 0ms);
-}
-
-.tile.reveal.reveal-in {
-  opacity: 1;
-  translate: 0 0;
-  scale: 1;
-}
-
-.tile.reveal.reveal-in::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: 3;
-  pointer-events: none;
-  background: linear-gradient(
-    105deg,
-    transparent 32%,
-    rgba(94, 234, 212, 0.16) 46%,
-    rgba(255, 255, 255, 0.12) 52%,
-    transparent 66%
-  );
-  transform: translateX(-130%);
-  animation: tile-shine 1.1s cubic-bezier(0.22, 1, 0.36, 1) 0.16s forwards;
-}
-
-@keyframes tile-shine {
-  to {
-    transform: translateX(130%);
-  }
-}
-
-/* 自动漫游：先错峰淡出，再换图错峰淡入；深色隐入夜色，亮色被柔光洗白 */
-:root {
-  --roam-out-filter: brightness(0.72) blur(2px) saturate(0.9);
-  --roam-in-filter: brightness(1) blur(0px) saturate(1);
-}
-
-:root[data-theme="light"] {
-  --roam-out-filter: brightness(1.22) blur(2px) saturate(0.92);
-  --roam-in-filter: brightness(1) blur(0px) saturate(1);
-}
-
-.tile.roam-out {
-  opacity: 0 !important;
-  filter: var(--roam-out-filter);
-  scale: 0.985;
-  pointer-events: none;
-  transition:
-    opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1),
-    filter 0.32s cubic-bezier(0.22, 1, 0.36, 1),
-    scale 0.32s cubic-bezier(0.22, 1, 0.36, 1) !important;
-  transition-delay: var(--stagger, 0ms) !important;
-}
-
-.tile.roam-in {
-  animation: tile-roam-in 0.62s cubic-bezier(0.22, 1, 0.36, 1) both;
-  animation-delay: var(--stagger, 0ms);
-}
-
-@keyframes tile-roam-in {
-  from {
-    opacity: 0;
-    filter: var(--roam-out-filter);
-    translate: 0 12px;
-    scale: 0.99;
-  }
-  to {
-    opacity: 1;
-    filter: var(--roam-in-filter);
-    translate: 0 0;
-    scale: 1;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .tile.reveal {
-    opacity: 1;
-    translate: 0;
-    scale: 1;
-    transition: none;
-  }
-  .tile.reveal.reveal-in::after {
-    display: none;
-  }
-  .tile.roam-out,
-  .tile.roam-in {
-    animation: none !important;
-    transition: none !important;
-    opacity: 1 !important;
-    filter: none !important;
-    translate: 0 !important;
-    scale: 1 !important;
-  }
 }
 
 .tile:hover {
@@ -1512,18 +1405,6 @@ tr.pick td {
 
 /* ---------- 广场 hero ---------- */
 
-.plaza-hero {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1.04fr) minmax(340px, 0.96fr);
-  align-items: center;
-  gap: 28px;
-  padding: 26px 0 44px;
-  margin-bottom: 26px;
-  border-bottom: 1px solid var(--border);
-  overflow: hidden;
-}
-
 /* 歌单侧栏打开时，广场整页给右侧让出它的位置：
    hero 和图片网格一起收窄，圆片顺着网格往画面中间滑，
    既不会被侧栏压住，下面的图片也不会被盖掉。
@@ -1589,128 +1470,6 @@ tr.pick td {
   font-size: 13px;
   font-weight: 300;
   line-height: 1.95;
-}
-
-.plaza-hero-actions {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  flex-wrap: wrap;
-  margin: 26px 0 20px;
-}
-
-.plaza-hero-actions .btn {
-  min-height: 44px;
-  padding: 0 20px;
-}
-
-.plaza-hero-actions .btn.gho {
-  border-color: var(--border);
-  background: var(--surface-2);
-  color: var(--muted);
-}
-
-.plaza-hero-actions .btn.gho:hover {
-  border-color: var(--border-strong);
-  background: var(--primary-soft);
-  color: var(--primary);
-}
-
-.auto-roam {
-  position: relative;
-  gap: 8px;
-  max-width: 230px;
-  overflow: hidden;
-  white-space: nowrap;
-  transition:
-    max-width .36s cubic-bezier(.2, .7, .2, 1),
-    opacity .26s ease,
-    transform .36s cubic-bezier(.2, .7, .2, 1),
-    padding .36s ease,
-    margin .36s ease,
-    border-width .26s ease;
-}
-
-/* 非随机排序时自动漫游收起，只留「投递影像」；用宽度收拢而不是直接 display:none。
-   选择器带上 .plaza-hero-actions，压过窄屏那条 `.plaza-hero-actions .btn { flex:1 }` */
-.plaza-hero-actions .auto-roam.is-hidden {
-  flex: 0 0 0;
-  max-width: 0;
-  padding-left: 0;
-  padding-right: 0;
-  margin-left: -9px;
-  border-width: 0;
-  opacity: 0;
-  transform: translateX(-12px) scale(.92);
-  pointer-events: none;
-}
-
-/* 出现时像一点萤火散开：轻微模糊 → 清晰，同时带一圈短暂的光晕 */
-.auto-roam.is-revealing {
-  animation: auto-roam-in .48s cubic-bezier(.2, .8, .2, 1) both;
-}
-
-@keyframes auto-roam-in {
-  0% {
-    opacity: 0;
-    transform: translateX(-14px) scale(.9);
-    filter: blur(3px);
-    box-shadow: 0 0 0 rgba(79, 224, 182, 0);
-  }
-  55% {
-    opacity: 1;
-    transform: translateX(1px) scale(1.02);
-    filter: blur(0);
-    box-shadow: 0 0 24px var(--glow);
-  }
-  100% {
-    opacity: 1;
-    transform: translateX(0) scale(1);
-    box-shadow: 0 0 0 rgba(79, 224, 182, 0);
-  }
-}
-
-.auto-roam .auto-label {
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
-.auto-dot {
-  width: 6px;
-  height: 6px;
-  flex: 0 0 6px;
-  border-radius: 50%;
-  background: var(--faint);
-  transition: background 0.2s, box-shadow 0.2s;
-}
-
-.auto-roam.on .auto-dot {
-  background: var(--primary);
-  box-shadow: 0 0 10px var(--primary);
-  animation: theme-flicker 2.8s ease-in-out infinite;
-}
-
-.auto-roam[aria-pressed="false"] {
-  color: var(--muted);
-}
-
-.plaza-hero-meta {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  flex-wrap: wrap;
-  color: var(--faint);
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-}
-
-.plaza-hero-meta i {
-  width: 2px;
-  height: 2px;
-  border-radius: 50%;
-  background: var(--faint);
 }
 
 .plaza-hero-visual {
@@ -1812,10 +1571,6 @@ tr.pick td {
   display: block;
   opacity: 1;
   transition: opacity .7s ease, transform 1.1s cubic-bezier(0.2, 0.7, 0.2, 1);
-  /* 动画一直挂着、靠 play-state 暂停/继续：暂停时停在当前角度，
-     恢复时从那里接着转；直接增删 animation 会让它瞬间回到 0°。 */
-  animation: music-spin 24s linear infinite;
-  animation-play-state: paused;
 }
 
 /* 自动漫游换图：新图先透明，下一帧再淡入；旧图垫在下面直到淡入结束 */
@@ -1825,11 +1580,6 @@ tr.pick td {
 
 .hero-frame:hover .hero-frame-inner {
   transform: scale(1.03);
-}
-
-/* 音乐播放时，圆片像唱片一样转；暂停就停在当前角度 */
-.hero-frame.is-playing .hero-frame-inner img {
-  animation-play-state: running;
 }
 
 /* 播放时用 Web Audio 的频谱变量驱动光环与圆片的呼吸；
@@ -1888,14 +1638,6 @@ tr.pick td {
   width: 100%;
   height: 100%;
   color: var(--primary);
-}
-
-.hero-core .logo-mark {
-  width: 58%;
-  height: 58%;
-  flex: none;
-  opacity: 0.7;
-  filter: drop-shadow(0 0 28px var(--glow));
 }
 
 .hero-frame::after {
@@ -1974,56 +1716,6 @@ tr.pick td {
   font-size: 8.5px;
 }
 
-.plaza-toolbar {
-  margin: 4px 0 14px;
-  padding: 9px 12px;
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  /* 工具条下面就是壁纸：给一层不透明底板，亮色壁纸下按钮和输入框也不会
-     「看不见」。backdrop-filter 只在支持时兜一层柔化，不支持也不影响可读性 */
-  background: var(--surface);
-  backdrop-filter: blur(14px) saturate(1.1);
-  -webkit-backdrop-filter: blur(14px) saturate(1.1);
-  position: relative;
-  z-index: 1;
-}
-
-.plaza-toolbar .f {
-  min-height: 34px;
-  background: var(--surface-2);
-}
-
-.plaza-toolbar .btn.sm {
-  min-height: 34px;
-}
-
-/* 搜索框和列数/换一批/排序同一行；窄屏时搜索自己占一行 */
-.plaza-tag-search-form {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 0 1 280px;
-  min-width: 0;
-}
-
-.plaza-tag-search-form .plaza-tag-search {
-  flex: 1 1 auto;
-  width: auto;
-  min-width: 0;
-}
-
-.plaza-tag-search-btn.is-dirty {
-  border-color: var(--primary);
-  color: var(--primary);
-  box-shadow: 0 0 0 2px var(--primary-soft);
-}
-
-.plaza-toolbar-label {
-  color: var(--faint);
-  font-size: 11.5px;
-  white-space: nowrap;
-}
-
 /* 广场标签云：搜索与筛选的可见参考，点了就按该标签过滤 */
 .plaza-tags {
   display: flex;
@@ -2082,39 +1774,6 @@ tr.pick td {
 .plaza-tags-empty {
   color: var(--faint);
   font-size: 11.5px;
-}
-
-@media (max-width: 767px) {
-  .plaza-toolbar {
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  .plaza-tag-search-form {
-    flex: 1 1 100%;
-    width: 100%;
-    order: -1;
-  }
-  .plaza-tag-search {
-    flex: 1 1 auto;
-    width: auto;
-    min-height: 38px;
-    font-size: 16px;
-  }
-  .plaza-tag-search-btn {
-    min-height: 38px;
-  }
-  .plaza-toolbar-label {
-    display: none;
-  }
-  .plaza-toolbar .spacer {
-    display: none;
-  }
-  .plaza-tags {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    padding-bottom: 4px;
-    scrollbar-width: thin;
-  }
 }
 
 .plaza-tags .chip.on {
@@ -3481,23 +3140,7 @@ tr.pick td {
     gap: 12px;
   }
 
-  /* 平板也按单列摆：两列时圆片已经贴到右侧，侧栏一开就会压住。
-     单列之后圆片居中，开侧栏时再靠 hero 的右内边距整体左移。 */
-  .plaza-hero {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 14px;
-    padding-top: 18px;
-  }
 
-  .plaza-hero-visual {
-    justify-self: center;
-    max-width: 370px;
-    margin: 2px auto 8px;
-  }
-
-  .plaza-hero-title {
-    font-size: clamp(46px, 11vw, 72px);
-  }
 }
 
 @media (max-width: 900px) {
@@ -3649,31 +3292,6 @@ tr.pick td {
     font-size: 36px;
   }
 
-  .plaza-hero {
-    padding-bottom: 26px;
-    margin-bottom: 18px;
-  }
-
-  .plaza-hero-title {
-    margin-top: 13px;
-    font-size: clamp(44px, 13vw, 60px);
-  }
-
-  .plaza-hero-desc {
-    font-size: 12px;
-    line-height: 1.85;
-  }
-
-  .plaza-hero-actions .btn {
-    flex: 1;
-    min-height: 44px;
-    padding: 0 14px;
-  }
-
-  .plaza-hero-visual {
-    max-width: 300px;
-  }
-
   .hero-chip {
     max-width: 158px;
     padding: 8px 10px;
@@ -3692,7 +3310,7 @@ tr.pick td {
   }
 
   .igrid {
-    --plaza-gap: 10px;
+    --plaza-gap: 6px;
   }
 
   .tile {
@@ -4812,7 +4430,6 @@ tr.pick td {
   .music-cover > svg,
   .hero-frame-inner img,
   .hero-frame.is-tapping,
-  .auto-roam.is-revealing,
   .announcement-spark {
     animation: none !important;
   }
@@ -4851,20 +4468,41 @@ tr.pick td {
  * 原来 .card 用半透明 surface，壁纸一花就透上来，用户管理那种密集表格
  * 基本读不出行。没配壁纸的时候保持原来的通透。
  */
-body.has-site-bg .card,
-body.has-site-bg .table-wrap,
-body.has-site-bg .qtip,
-body.has-site-bg .plaza-toolbar,
-body.has-site-bg .sidebar {
-  background: color-mix(in srgb, var(--surface-solid) 94%, transparent);
+/*
+ * 配了壁纸时，这些面板统一按 --card-alpha 铺底，顶栏和底栏也算在内。
+ *
+ * 选择器前面挂 :root 是为了压过 :root[data-theme="light"] 那几条浅色覆盖：
+ * 它们直接写 background，不挂的话浅色主题下顶栏、底栏和相册工具栏还是用
+ * 写死的底色，滑块对它们不起作用。
+ */
+:root body.has-site-bg .card,
+:root body.has-site-bg .table-wrap,
+:root body.has-site-bg .qtip,
+:root body.has-site-bg .plaza-toolbar,
+:root body.has-site-bg .sidebar,
+:root body.has-site-bg .navbar,
+:root body.has-site-bg .tabbar,
+:root body.has-site-bg .albums-split .albumlist,
+:root body.has-site-bg .albums-body .albums-toolbar,
+:root body.has-site-bg .settings-bar {
+  background: color-mix(in srgb, var(--surface-solid) var(--card-alpha), transparent);
+  /* 这几块原本各带一层背景模糊。不透明度调到 0 时那层模糊还在，
+     看到的是糊成一片的壁纸而不是壁纸本身，所以一并关掉。 */
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 /* 表格行再兜一层，有些表格直接挂在页面上，不在 .card 里。
-   用 :where() 压掉特异性，免得盖掉 tr.pick 的选中底色。 */
+   比卡片低两个百分点，行与行之间还看得出分界；用 :where() 压掉特异性，
+   免得盖掉 tr.pick 的选中底色。 */
 body.has-site-bg :where(tbody tr) {
-  background: color-mix(in srgb, var(--surface-solid) 92%, transparent);
+  background: color-mix(
+    in srgb,
+    var(--surface-solid) max(0%, calc(var(--card-alpha) - 2%)),
+    transparent
+  );
 }
 
 body.has-site-bg :where(tbody tr:hover) {
-  background: color-mix(in srgb, var(--surface-solid) 97%, var(--primary-soft));
+  background: color-mix(in srgb, var(--surface-solid) var(--card-alpha), var(--primary-soft));
 }

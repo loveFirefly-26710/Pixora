@@ -125,7 +125,11 @@ const listeners = new Set<Listener>();
 const lyricCache = new Map<string, string>();
 let audio: HTMLAudioElement | null = null;
 let loadingPromise: Promise<void> | null = null;
-let lastPlayErrorAt = 0;
+// A late rejection from a prior play() must never override pause or a song change.
+let playbackId = 0;
+let pendingPlay = 0;
+let playlistId = 0;
+let playlistLoadedAt = 0;
 /** 播放中按 ~10Hz 把 audio.currentTime 同步进状态：timeupdate 只有 4Hz，歌词和进度条会慢半拍。 */
 let progressFrame = 0;
 let lastProgressTick = 0;
@@ -418,11 +422,13 @@ function configured(): boolean {
 function ensureAudio(): HTMLAudioElement {
   if (audio) return audio;
   audio = new Audio();
-  audio.preload = "metadata";
+  audio.preload = "none";
   audio.volume = gainNode ? 1 : effectiveVolume();
   applyMuteFlag();
   bindRhythmGesture();
-  audio.addEventListener("play", () => {
+  audio.addEventListener("playing", () => {
+    if (audio?.paused || userPaused) return;
+    state.message = null;
     disarmAutoplayUnlock();
     state.playing = true;
     notify();
@@ -472,11 +478,11 @@ function ensureAudio(): HTMLAudioElement {
   audio.addEventListener("loadedmetadata", syncDuration);
   audio.addEventListener("durationchange", syncDuration);
   audio.addEventListener("error", () => {
-    if (!audio?.src) return;
+    if (!audio?.src || !audio.error || pendingPlay) return;
     state.playing = false;
     stopRhythm();
     stopProgressTicker();
-    state.message = "这首音频加载失败，换一首试试";
+    state.message = "音频连接中断，点击播放可重新连接。";
     notify();
   });
   return audio;
@@ -505,6 +511,10 @@ export async function preloadMusic(): Promise<void> {
 
 /** 管理员改完音乐设置后调用：停掉旧音频、清空缓存，再按新配置拉一次。 */
 export async function reloadMusic(): Promise<void> {
+  ++playbackId;
+  ++playlistId;
+  loadingPromise = null;
+  pendingPlay = 0;
   disarmAutoplayUnlock();
   stopRhythm();
   stopProgressTicker();
@@ -534,6 +544,8 @@ export async function reloadMusic(): Promise<void> {
 async function loadPlaylist(): Promise<void> {
   if (state.loaded) return;
   if (loadingPromise) return loadingPromise;
+  const version = ++playlistId;
+  const selected = currentTrack()?.id;
   state.loading = true;
   state.enabled = configured();
   notify();
@@ -544,11 +556,15 @@ async function loadPlaylist(): Promise<void> {
       const data = await request<MusicPlaylist>("/music/playlist", {
         signal: controller.signal,
       });
-      state.tracks = data.tracks ?? [];
+      if (version !== playlistId) return;
+      state.tracks = (data.tracks ?? []).filter(track => track.audio_url?.trim());
+      playlistLoadedAt = Date.now();
       state.message = data.message;
       state.loaded = true;
-      if (state.tracks.length > 0) prepareTrack(initialIndex());
+      const saved = state.tracks.findIndex(t => t.id === selected);
+      if (state.tracks.length > 0) prepareTrack(saved >= 0 ? saved : initialIndex());
     } catch (err) {
+      if (version !== playlistId) return;
       state.message = controller.signal.aborted
         ? "歌单读取超时（15 秒），请检查音乐 API 或备用源"
         : err instanceof Error
@@ -559,6 +575,7 @@ async function loadPlaylist(): Promise<void> {
       state.loaded = false;
     } finally {
       window.clearTimeout(timer);
+      if (version !== playlistId) return;
       state.loading = false;
       loadingPromise = null;
       notify();
@@ -578,7 +595,7 @@ function prepareTrack(index: number): void {
   const track = state.tracks[index];
   if (!track) return;
   const player = ensureAudio();
-  if (player.src !== new URL(track.audio_url, location.href).href) {
+  if (player.error || player.src !== new URL(track.audio_url, location.href).href) {
     player.src = track.audio_url;
   }
   // 重复点当前这首也要从头开始：只重置 state 而没动音频的话，
@@ -636,41 +653,80 @@ async function loadLyrics(track: MusicTrack): Promise<void> {
 }
 
 async function startPlayback(silent = false): Promise<void> {
+  if (!currentTrack() || (silent && (pendingPlay || userPaused))) return;
+  const id = ++playbackId;
   const player = ensureAudio();
-  if (!player.src) {
-    const first = state.tracks[state.index];
-    if (!first) return;
-    prepareTrack(state.index);
-  }
+  const active = () => id === playbackId && !userPaused && configured();
+  pendingPlay = id;
+  const first = state.index;
+  const limit = Math.min(state.tracks.length, 4);
   try {
-    await player.play();
-  } catch {
-    const now = Date.now();
-    if (!silent && now - lastPlayErrorAt > 8000) {
-      lastPlayErrorAt = now;
-      toastError(new Error("播放没有开始，请再点一次"));
+    for (let pos = 0; pos < limit && active(); pos++) {
+      if (pos) prepareTrack((first + pos) % state.tracks.length);
+      // Reconnect the requested track once. Only a source failure may skip it.
+      for (let attempt = 0; attempt < (pos ? 1 : 2) && active(); attempt++) {
+        if (!player.src || player.error || attempt) {
+          player.src = currentTrack()!.audio_url;
+          player.load();
+        }
+        let timeout = 0;
+        try {
+          // Do not await anything before play() on a user gesture.
+          const started = player.play();
+          await Promise.race([started, new Promise<never>((_, reject) => {
+            timeout = window.setTimeout(() => reject(new Error("音频连接超时")), 10000);
+          })]);
+          if (active()) {
+            disarmAutoplayUnlock();
+            if (pos && !silent) toast("上一首暂时不可用，已切换到「"+currentTrack()!.title+"」");
+          }
+          return;
+        } catch (err) {
+          if (!active()) return;
+          if (err instanceof DOMException && err.name === "NotAllowedError") {
+            if (silent) {
+              armAutoplayUnlock();
+              if (!autoplayToastShown) {
+                autoplayToastShown = true;
+                toast("浏览器已暂停自动播放，点击播放按钮即可收听。");
+              }
+            } else toastError("浏览器阻止了播放，请允许此站点播放声音。");
+            return;
+          }
+          player.pause();
+        } finally { window.clearTimeout(timeout); }
+      }
     }
-  }
+    if (active()) {
+      state.playing = false;
+      state.loaded = false;
+      state.message = "暂时没有可播放的音频，请检查音乐来源或网络连接。";
+      if (!silent) toastError(state.message);
+      notify();
+    }
+  } finally { if (pendingPlay === id) pendingPlay = 0; }
 }
 
-/** 顶部按钮与广场唱片都走它。 */
+/** 顶部按钮、卡片与广场共用同一播放意图。 */
 export async function toggleMusic(): Promise<void> {
   disarmAutoplayUnlock();
   state.enabled = configured();
   if (!state.enabled) return;
-  if (!state.loaded) await loadPlaylist();
-  if (state.tracks.length === 0) {
-    openPanel("playlist");
-    return;
-  }
   const player = ensureAudio();
-  if (player.paused) {
-    userPaused = false;
-    await startPlayback();
-  } else {
+  const id = ++playbackId;
+  if (!player.paused || pendingPlay) {
+    pendingPlay = 0;
     userPaused = true;
     player.pause();
+    return;
   }
+  userPaused = false;
+  // Remote stream URLs expire after 12 hours, including on a sleeping tab.
+  if (getState().site?.music?.source === "api" && Date.now()-playlistLoadedAt > 11*3600000) state.loaded = false;
+  if (!state.loaded) await loadPlaylist();
+  if (id !== playbackId || userPaused) return;
+  if (!state.tracks.length) { openPanel("playlist"); return; }
+  await startPlayback();
 }
 
 export function selectTrack(index: number): void {
@@ -708,6 +764,8 @@ export async function next(): Promise<void> {
     void startPlayback();
     return;
   }
+  playbackId++;
+  pendingPlay = 0;
   // 顺序播放：到最后一首停下，保留在当前曲目
   const player = ensureAudio();
   player.pause();
@@ -821,27 +879,11 @@ export async function autoPlayIfConfigured(): Promise<void> {
     disarmAutoplayUnlock();
     return;
   }
-  if (userPaused) return;
+  if (userPaused || pendingPlay || state.playing) return;
+  const id = playbackId;
   if (!state.loaded) await loadPlaylist();
-  if (state.tracks.length === 0) return;
-  if (state.playing) {
-    disarmAutoplayUnlock();
-    return;
-  }
-  const player = ensureAudio();
-  if (!player.src) prepareTrack(initialIndex());
-  try {
-    await player.play();
-    disarmAutoplayUnlock();
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "NotAllowedError") {
-      armAutoplayUnlock();
-      if (!autoplayToastShown) {
-        autoplayToastShown = true;
-        toast("浏览器需要一次点击或触摸才能开始播放", { duration: 5000 });
-      }
-    }
-  }
+  if (id !== playbackId || !state.tracks.length || userPaused || state.playing) return;
+  await startPlayback(true);
 }
 
 /** 解析 LRC：一行可有多个时间戳；`[ar:]` 这类元信息忽略。 */

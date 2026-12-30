@@ -139,6 +139,8 @@ impl AppState {
         query: Option<&str>,
         role_value: Option<&str>,
         status_value: Option<&str>,
+        group_id: Option<i64>,
+        near_quota: bool,
         page: Option<i64>,
         per_page: Option<i64>,
     ) -> Result<Page<AdminUserRow>> {
@@ -149,9 +151,11 @@ impl AppState {
         };
         let page = self
             .repo
-            .list_users(&filter, PageRequest::new(page, per_page, 20, 100))
+            .list_users_in_group(&filter, PageRequest::new(page, per_page, 20, 100), group_id, near_quota)
             .await?;
         Ok(page.map(|row| AdminUserRow {
+            nickname:row.nickname,
+            group_id: row.group_id,
             guest: crate::guest::is_guest_uid(&row.uid),
             id: row.id,
             uid: row.uid,
@@ -191,6 +195,8 @@ impl AppState {
 
         Ok(AdminUserDetail {
             user: AdminUserRow {
+                nickname:summary.nickname,
+                group_id: summary.group_id,
                 id: summary.id,
                 uid: summary.uid,
                 email: summary.email,
@@ -681,8 +687,8 @@ impl AppState {
                     mail_error = delivery.detail;
                 }
                 Err(err) => {
-                    mail_error = Some(err.message());
-                    tracing::warn!(user = %target.email, error = %err, "处置通知邮件发送失败");
+                    mail_error = Some(err.client_message());
+                    tracing::warn!(user_id = target.id, code = err.code(), "处置通知邮件发送失败");
                 }
             }
         }
@@ -939,6 +945,8 @@ impl AppState {
 /// 管理端用户行（契约 8.1 的 `UserRow`）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AdminUserRow {
+    pub nickname:String,
+    pub group_id: Option<i64>,
     pub id: i64,
     pub uid: String,
     pub email: String,
@@ -1016,6 +1024,7 @@ pub struct AdminUserDetail {
 /// 管理端的会话记录行（cookie 记录）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AdminSessionRow {
+    pub nickname:String,
     pub id: i64,
     pub user_id: i64,
     pub uid: String,
@@ -1053,6 +1062,7 @@ impl AppState {
             let current = current_session_id == Some(row.id);
             AdminSessionRow {
                 id: row.id,
+                    nickname:row.nickname,
                 user_id: row.user_id,
                 uid: row.uid,
                 email: row.email,

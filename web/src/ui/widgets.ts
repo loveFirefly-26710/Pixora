@@ -15,22 +15,13 @@ import {
   ROLE_LABEL,
 } from "../core/format";
 import { toastWithCode } from "../core/toast";
+import { scheduleMasonry } from "./masonry";
 import type { ImageItem } from "../core/types";
 
-/**
- * 页面标题。
- *
- * UI 原型里每屏顶部那段「标题 + 说明」是**给评审者看的批注**，不在浏览器窗口（`.frame`）
- * 之内，所以应用界面里不该出现。这里改成只读屏可见：排版与原型一致，屏幕阅读器
- * 仍然能拿到页面标题，不为了视觉还原把可访问性丢掉。
- */
+/** Subpages need a visible title on narrow screens, where the navbar hides breadcrumbs. */
 export function pageHead(title: string, description?: string): HTMLElement {
-  return h(
-    "h2.sr-only",
-    null,
-    h("span", { text: title }),
-    description ? h("span", { text: `：${description}` }) : null,
-  );
+  if (location.hash.startsWith("#/install")) return h("h2.sr-only", { text: title });
+  return h("header.ff-heading", null, h("h2", { text: title }), description ? h("p", { text: description }) : null);
 }
 
 /**
@@ -76,7 +67,7 @@ export function cardNode(head: Node | null, ...content: Array<Node | null>): HTM
 
 export function cardHead(title: string, extra?: Node | null): HTMLElement {
   return h(
-    "div.flexline",
+    "div.flexline.card-heading",
     { style: { marginBottom: "10px" } },
     h("h4", { text: title, style: { margin: "0" } }),
     extra,
@@ -93,6 +84,7 @@ let fieldSeq = 0;
 
 export function field(label: string, control: Node, tip?: string): HTMLElement {
   const labelEl = h("label.f", { text: label });
+  const hint = tip ? h("div.tip", { text: tip }) : null;
   if (control instanceof HTMLElement) {
     // 密码框的外面可能包着一层 .pw-wrap（显示/隐藏按钮），标签要绑到里面
     // 真正那个 input 上，否则 for 指向一个 div，屏幕阅读器读不出名字。
@@ -105,6 +97,10 @@ export function field(label: string, control: Node, tip?: string): HTMLElement {
     if (named) {
       const id = named.id || `fld-${++fieldSeq}`;
       named.id = id;
+      if (hint) {
+        hint.id = "hint-" + (++fieldSeq);
+        named.setAttribute("aria-describedby", [named.getAttribute("aria-describedby"), hint.id].filter(Boolean).join(" "));
+      }
       labelEl.setAttribute("for", id);
       // 按钮组之类的容器不适合直接用 aria-label，会被读成一整个控件
       if (!named.getAttribute("aria-label")) {
@@ -117,7 +113,7 @@ export function field(label: string, control: Node, tip?: string): HTMLElement {
     null,
     labelEl,
     control,
-    tip ? h("div.tip", { text: tip }) : null,
+    hint,
   );
 }
 
@@ -465,7 +461,7 @@ export function skeletonTiles(count = 8): HTMLElement[] {
 
 /** 自带网格容器的骨架屏。页面直接用它替换整块列表时使用。 */
 export function skeletonGrid(count = 8): HTMLElement {
-  return h("div.grid.igrid", null, ...skeletonTiles(count));
+  return h("div.grid.skelgrid", null, ...skeletonTiles(count));
 }
 
 /** 分页条。总数不超过一页时不显示。 */
@@ -575,7 +571,10 @@ export function thumbImage(item: {
     if (stage === "retry" && primary !== item.url) {
       img.dataset.fallback = "original";
       img.src = item.url;
+      return;
     }
+    img.classList.add("ff-unavailable");
+    img.alt = "图片加载失败，点击预览重试";
   });
   return img;
 }
@@ -614,11 +613,32 @@ export function imageTile(
   if (item.width && item.height) {
     thumb.style.setProperty("--ratio", `${item.width} / ${item.height}`);
   }
-  if (item.has_thumb && item.thumb_url) {
-    thumb.append(thumbImage({ url: item.url, thumb_url: item.thumb_url, has_thumb: true, tags: item.tags }));
-  } else {
-    // 没有缩略图时直接用原图，靠容器缩放，带宽影响有限
-    thumb.append(thumbImage({ url: item.url, tags: item.tags }));
+  const img =
+    item.has_thumb && item.thumb_url
+      ? thumbImage({ url: item.url, thumb_url: item.thumb_url, has_thumb: true, tags: item.tags })
+      : // 没有缩略图时直接用原图，靠容器缩放，带宽影响有限
+        thumbImage({ url: item.url, tags: item.tags });
+  thumb.append(img);
+
+  // 尺寸读错的老数据靠这一步兜底。手机竖拍的照片存的是旋转前的宽高
+  // （1080×1920），浏览器画出来是转正后的 1920×1080，容器按竖图留位就会裁掉
+  // 两边。图片加载完按真实像素把比例改回来。
+  {
+    const stored = item.width && item.height ? item.width / item.height : 0;
+    img.addEventListener(
+      "load",
+      () => {
+        const real = img.naturalWidth / img.naturalHeight;
+        if (!Number.isFinite(real) || real <= 0) return;
+        if (!stored || Math.abs(real - stored) / Math.max(real, stored) > 0.15) {
+          thumb.style.setProperty("--ratio", `${img.naturalWidth} / ${img.naturalHeight}`);
+          // 高度变了，瀑布流的跨行数要跟着重算，否则这一格会空出一截
+          const grid = thumb.closest(".igrid");
+          if (grid instanceof HTMLElement) scheduleMasonry(grid);
+        }
+      },
+      { once: true },
+    );
   }
 
   const time = options.subtitle ?? relativeTime(item.upload_time);

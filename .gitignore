@@ -41,3 +41,10 @@ Thumbs.db
 /probe.png
 /tiny.png
 /big.png
+
+/deploy/source-data/
+/deploy/data/
+/backups/
+/deploy/restored-*/
+# Encrypted site backups
+*.pxb

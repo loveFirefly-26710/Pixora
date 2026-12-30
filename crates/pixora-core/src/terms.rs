@@ -105,13 +105,15 @@ impl AppState {
     ///   - 没有生效版本 → `false`（站点还没发布过条款，不拦人）；
     ///   - 已同意当前生效版本 → `false`；
     ///   - 生效版本要求重新同意且他还没同意 → `true`；
-    ///   - 生效版本没要求重新同意，但他也没同意过这一版 → 同样按需要处理。
-    ///     首次注册的用户属于这一种：登录后要走一次通告弹窗，所以判定必须
-    ///     基于「有没有同意过当前这一版」，而不是「有没有同意过任意版本」。
+    ///   - 无需重新同意时，仅提示从未同意过任何版本的用户。
     pub async fn terms_required(&self, user: &User) -> Result<bool> {
         let Some(active) = self.repo.active_terms().await? else {
             return Ok(false);
         };
+        self.requires_consent_for(user, &active).await
+    }
+
+    pub async fn requires_consent_for(&self, user: &User, active: &TermsVersion) -> Result<bool> {
         if self.repo.find_consent(user.id, active.id).await?.is_some() {
             return Ok(false);
         }

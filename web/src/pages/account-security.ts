@@ -37,7 +37,7 @@ export async function render(ctx: PageContext): Promise<void> {
   const pad = h("div.pad");
   ctx.outlet.append(pad);
   pad.append(
-    pageHead("安全", "密码、二次验证、登录提醒和活跃会话管理。三块内容都在这一页，不再分栏。"),
+    pageHead("账号安全", "管理密码、二次验证和登录提醒，检查已登录设备。"),
   );
 
   const verifySlot = h("div");

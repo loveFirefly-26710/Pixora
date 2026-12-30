@@ -1,3 +1,4 @@
+import {previewSource} from "./preview";
 /**
  * 预览浮层。
  *
@@ -9,12 +10,17 @@
  * 而它自己有一堆事件与手势状态，塞进页面里会让页面难读。
  */
 
-import { h, copyText } from "../core/dom";
+import { h } from "../core/dom";
 import { formatBytes, formatDateTime, formatDimensions } from "../core/format";
-import { toastWithCode } from "../core/toast";
+import {linkDialog} from "../core/links";
 import type { ImageItem } from "../core/types";
 
 export interface LightboxOptions {
+  onInfo?: (item:ImageItem)=>void;
+  onEdit?: (item:ImageItem)=>void;
+  onShare?: (item: ImageItem) => void;
+  onLinks?: (item: ImageItem) => void;
+  onReport?: (item: ImageItem) => void;
   /** 关闭后的回调（相册页用它恢复滚动位置） */
   onClose?: () => void;
   /** 从浮层删除当前图片（相册页提供） */
@@ -60,6 +66,8 @@ export function openLightbox(
   // 缩放百分比只在放大/缩小时显示（见 applyTransform）
   const zoomBadge = h("div.lb-zoom", { hidden: true });
   const stage = h("div.lb-stage", null, image, zoomBadge);
+  const loadPreview=previewSource(stage,image);
+  const returnTo=document.activeElement;
   const title = h("b");
   const counter = h("span.cnt");
   const hint = h("span.lb-hint", {
@@ -93,7 +101,7 @@ export function openLightbox(
 
   const root = h(
     "div.lb",
-    null,
+    {role:"dialog","aria-modal":"true","aria-label":"图片预览"},
     h("div.lb-top", null, title, counter, h("span.spacer"), hint, closeButton),
     h("div.lb-main", null, h("div", { style: { display: "flex", gap: "12px", flex: "1" } }, prevButton, stage, nextButton), side),
     thumbs,
@@ -165,7 +173,7 @@ export function openLightbox(
     counter.textContent = `${index + 1} / ${items.length}`;
 
     const previous = image.getAttribute("src");
-    image.src = item.url;
+    loadPreview(item.url);
     image.alt = item.title ?? item.short_hash;
     // 切图时轻微横移 + 淡入；不碰缩放/拖动用的 inline transform 结果
     if (
@@ -194,8 +202,8 @@ export function openLightbox(
         h("br"),
         `格式 ${item.ext.toUpperCase()}`,
         h("br"),
-        `相册 ${item.album_name ?? "默认相册"}`,
-        h("br"),
+        item.album_name ? `相册 ${item.album_name}` : null,
+        item.album_name ? h("br") : null,
         `上传 ${formatDateTime(item.upload_time)}`,
       ),
       h("div", { style: { margin: "10px 0 4px", color: "var(--muted)" }, text: "SHA-256" }),
@@ -203,15 +211,16 @@ export function openLightbox(
       actions(item),
     );
 
+    const start=Math.max(0,index-20);
     thumbs.replaceChildren(
-      ...items.map((item, itemIndex) =>
+      ...items.slice(start, index+21).map((item, offset) =>
         h("button.ph", {
           type: "button",
-          class: itemIndex === index ? "cur" : "",
+          class: start+offset === index ? "cur" : "",
           title: item.title ?? item.short_hash,
           on: {
             click: () => {
-              index = itemIndex;
+              index = start+offset;
               scale = 1;
               offsetX = 0;
               offsetY = 0;
@@ -223,7 +232,7 @@ export function openLightbox(
     );
 
     // 当前缩略图滚进可视区
-    const active = thumbs.children[index] as HTMLElement | undefined;
+    const active = thumbs.children[index-start] as HTMLElement | undefined;
     active?.scrollIntoView({ block: "nearest", inline: "center" });
 
     applyTransform();
@@ -250,12 +259,11 @@ export function openLightbox(
   function actions(item: ImageItem): HTMLElement {
     const copy = h("button.btn.sm.pri", {
       type: "button",
-      text: "复制直链",
+      text: "获取链接",
       style: { flex: "1" },
       on: {
         click: async () => {
-          const ok = await copyText(item.url);
-          if (ok) toastWithCode("✓ 已复制直链", item.url);
+          if(options.onLinks)options.onLinks(item);else linkDialog([item]);
         },
       },
     });
@@ -266,6 +274,17 @@ export function openLightbox(
       style: { flex: "1" },
     });
     const row = h("div", { style: { marginTop: "12px", display: "flex", gap: "6px" } }, copy, download);
+    row.style.flexWrap="wrap";
+    for(const [label,fn] of [["编辑信息",options.onInfo],["图片工具",options.onEdit],["分享",options.onShare]] as const){
+      if(fn)row.append(h("button.btn.sm",{type:"button",text:label,on:{click:()=>{close();fn(item)}}}));
+    }
+    if (options.onReport) {
+      row.append(h("button.btn.sm", {type:"button",text:"举报",on:{click:()=>{
+        const target=currentItem();
+        close();
+        options.onReport?.(target);
+      }}}));
+    }
     if (options.onDelete) {
       row.append(
         h("button.btn.sm.dgr", {
@@ -286,6 +305,7 @@ export function openLightbox(
 
   function close(): void {
     root.remove();
+    if(returnTo instanceof HTMLElement)returnTo.focus({preventScroll:true});
     document.body.style.overflow = "";
     document.removeEventListener("keydown", onKey);
     window.removeEventListener("hashchange", onHashChange);
@@ -434,15 +454,18 @@ export function openLightbox(
   window.addEventListener("hashchange", onHashChange);
   document.body.style.overflow = "hidden";
   document.body.appendChild(root);
+  closeButton.focus({preventScroll:true});
   paint();
 
   // 预取相邻图片，切换时不会先看到空白
-  for (const delta of [1, -1]) {
-    const neighbour = items[(index + delta + items.length) % items.length];
-    if (neighbour) {
-      const prefetch = new Image();
-      prefetch.src = neighbour.url;
-    }
+  // Avoid speculative full-size downloads on narrow or metered connections.
+  const connection=(navigator as Navigator & {connection?:{saveData?:boolean}}).connection;
+  const neighbour=items[index+1];
+  if(neighbour && neighbour.size>0 && neighbour.size<=2*1024*1024 &&
+     !connection?.saveData && matchMedia("(min-width: 960px)").matches){
+    const prefetch=new Image();
+    prefetch.fetchPriority="low";
+    prefetch.src=neighbour.url;
   }
 
   return { close };

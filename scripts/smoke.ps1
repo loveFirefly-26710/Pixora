@@ -26,6 +26,7 @@
 param(
     # 服务监听端口
     [int]$Port = 18080,
+    [switch]$Backup,
     # 服务二进制路径（默认用 debug 构建产物）
     [string]$ServerExe = "target\debug\pixora.exe",
     # 测试结束后保留临时目录，便于排查失败原因
@@ -46,9 +47,8 @@ function Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }
 function Ok($text) { Write-Host "  [OK] $text" -ForegroundColor Green }
 function Fail($text) {
     Write-Host "  [FAIL] $text" -ForegroundColor Red
-    if ($script:LogPath -and (Test-Path $script:LogPath)) {
-        Write-Host "--- 服务端日志尾部 ---" -ForegroundColor DarkGray
-        Get-Content $script:LogPath -Tail 40 -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+    if ($KeepTemp -and $script:LogPath) {
+        Write-Host "请在本机查看临时日志 $script:LogPath，分享前请去除敏感信息。" -ForegroundColor DarkGray
     }
     throw "冒烟测试失败：$text"
 }
@@ -97,21 +97,24 @@ function ExpectJson([string]$Json, [scriptblock]$Check, [string]$Label) {
     try {
         $d = $Json | ConvertFrom-Json
     } catch {
-        Write-Host "  响应原文：$Json" -ForegroundColor DarkGray
-        Fail "$Label：响应不是合法 JSON"
+        Fail "$Label：响应不是合法 JSON（省略正文以保护凭据）"
     }
     $actual = & $Check
     if (-not $actual) {
-        Write-Host "  响应原文：$Json" -ForegroundColor DarkGray
+        if ($d.error.code -match '^[A-Z0-9_]{1,64}$') {
+            Write-Host "  业务错误码 $($d.error.code)" -ForegroundColor DarkGray
+        }
         Fail "$Label"
     }
     Ok $Label
 }
 
 function ExpectStatus([string]$Url, [int]$Code, [string]$Label) {
-    $code = & curl.exe -s -o NUL -w "%{http_code}" $Url
-    if ($code -ne "$Code") { Fail "$Label：期望 HTTP $Code，实际 $code" }
-    Ok "$Label（HTTP $Code）"
+    # PowerShell 变量名不区分大小写，实际结果与 Code 参数必须使用不同的名称。
+    $actualCode = & curl.exe -s --max-time 30 -o NUL -w "%{http_code}" $Url
+    if ($LASTEXITCODE -ne 0) { Fail "${Label} 请求失败，curl 退出码 $LASTEXITCODE" }
+    if ($actualCode -ne "$Code") { Fail "${Label} 期望 HTTP $Code，实际 $actualCode" }
+    Ok "$Label（HTTP $actualCode）"
 }
 
 # ---------- 准备 ----------
@@ -129,7 +132,7 @@ if (-not $exe) {
 
 $work = Join-Path $env:TEMP ("pixora-smoke-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 $dataDir = Join-Path $work "data"
-$dbPath = Join-Path $work "pixora.db"
+$dbPath = Join-Path $dataDir "pixora.db"
 $log = Join-Path $work "server.log"
 $errLog = Join-Path $work "server.err.log"
 $jar = Join-Path $work "cookies.txt"
@@ -143,6 +146,7 @@ $script:Base = "http://127.0.0.1:$Port"
 $script:Csrf = ""
 
 $server = $null
+$previousEnvironment = @{}
 function Cleanup {
     if ($script:server -and -not $script:server.HasExited) {
         Stop-Process -Id $script:server.Id -Force -ErrorAction SilentlyContinue
@@ -150,16 +154,25 @@ function Cleanup {
     Pop-Location -ErrorAction SilentlyContinue
     if ($script:prevOutputEncoding) { [Console]::OutputEncoding = $script:prevOutputEncoding }
     if (-not $KeepTemp -and (Test-Path $work)) {
-        Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+        $target = (Resolve-Path -LiteralPath $work).ProviderPath
+        if ((Split-Path -Parent $target) -ne (Resolve-Path -LiteralPath $env:TEMP).ProviderPath -or
+            (Split-Path -Leaf $target) -notmatch '^pixora-smoke-[0-9a-f]{8}$') { throw "Unexpected smoke directory" }
+        Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
     } elseif ($KeepTemp) {
         Write-Host "临时目录保留在 $work" -ForegroundColor DarkGray
     }
 }
 
 try {
+    # 测试与开发、生产的配置隔离，尤其是安装令牌、主密钥、静态目录及第三方服务。
+    foreach ($entry in (Get-ChildItem Env: | Where-Object { $_.Name -like "PIXORA_*" -or $_.Name -eq "RUST_LOG" })) {
+        $previousEnvironment[$entry.Name] = $entry.Value
+        [Environment]::SetEnvironmentVariable($entry.Name, $null, "Process")
+    }
     Step "启动服务"
     # 环境变量要为子进程准备好：PowerShell 5.1 的 Start-Process 不支持 -Environment，
     # 所以先在当前进程设好，Start-Process 会继承。
+    $env:PIXORA_WEBHOOK_TARGETS = "{}"
     $env:PIXORA_DB_DRIVER = "sqlite"
     $env:PIXORA_DB_DSN = $dbPath
     $env:PIXORA_DATA_DIR = $dataDir
@@ -168,7 +181,7 @@ try {
     $env:PIXORA_SECURE_COOKIES = "false"
     $env:RUST_LOG = "info"
 
-    $script:server = Start-Process -FilePath $exe -PassThru -NoNewWindow `
+    $script:server = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput $log -RedirectStandardError $errLog
 
     $ready = $false
@@ -191,6 +204,9 @@ try {
     Ok "前端脚本可访问（$jsBytes 字节）"
 
     ExpectStatus "$script:Base/main.css" 200 "样式表可访问"
+    $artType = & curl.exe -s -o NUL -w "%{content_type}" "$script:Base/firefly.webp"
+    if ($artType -ne "image/webp") { Fail "主题插画类型异常 $artType" }
+    Ok "流萤主题插画可访问"
     ExpectStatus "$script:Base/albums" 200 "SPA 路由回落到 index.html"
 
     # 产物是固定文件名，不能长缓存：no-cache + ETag，第二次应当拿 304
@@ -204,7 +220,14 @@ try {
     Ok "静态资源带 ETag，重复请求拿 304"
 
     Step "安装向导"
-    $installToken = (Get-Content (Join-Path $dataDir "install.token") -Raw).Trim()
+    $installToken = Get-Content -LiteralPath (Join-Path $dataDir "install.token") -Raw
+    if ([string]::IsNullOrWhiteSpace($installToken)) { Fail "本次安装口令为空" }
+    $installToken = $installToken.Trim()
+    # stderr 正常情况下可能为空。仅检测匹配与否，不将含凭据的行写到控制台。
+    if (Select-String -LiteralPath @($log, $errLog) -Pattern $installToken -SimpleMatch -CaseSensitive -Quiet -Encoding UTF8 -ErrorAction Stop) {
+        Fail "启动日志包含安装口令"
+    }
+    Ok "标准输出和错误日志均未包含安装口令"
     $installHeader = @("-H", "X-Install-Token: $installToken")
     $status = HttpText ($installHeader + @("$script:Base/api/v1/install/status"))
     ExpectJson $status { -not $d.data.installed } "未安装状态"
@@ -279,6 +302,91 @@ try {
     $imageId = ($upload | ConvertFrom-Json).data.id
     $url = ($upload | ConvertFrom-Json).data.url
 
+    Step "注册邮箱白名单"
+    # 隔离实例单独关闭磁盘阈值，避免宿主机的磁盘占用率先拦截注册。
+    ExpectJson (Api PUT "/api/v1/admin/quota" @("-H","Content-Type: application/json","-d",(JsonBody "testCapacity" @{auto_close_enabled=$false;auto_close_on=90;auto_close_off=80}))) { $d.data.capacity } "隔离容量阈值"
+    ExpectJson (Api PUT "/api/v1/admin/settings" @("-H","Content-Type: application/json","-d",(JsonBody "registerSwitch" @{site=@{register_enabled=$true}}))) { $d.data.ok } "启用注册开关"
+    ExpectJson (Api GET "/api/v1/site") { !$d.data.registration_open } "空白名单默认拒绝注册"
+    ExpectJson (Api PUT "/api/v1/admin/settings" @("-H","Content-Type: application/json","-d",(JsonBody "badDomains" @{site=@{email_domains="*.example.com"}}))) { $d.error } "拒绝通配符"
+    ExpectJson (Api PUT "/api/v1/admin/settings" @("-H","Content-Type: application/json","-d",(JsonBody "domains" @{site=@{email_domains="@Example.com,QQ.com"}}))) { $d.data.ok } "保存注册白名单"
+    ExpectJson (Api GET "/api/v1/site") { "example.com" -in $d.data.register_email_domains } "域名归一化"
+    ExpectJson (Api POST "/api/v1/auth/register/code" @("-H","Content-Type: application/json","-d",(JsonBody "outsideDomain" @{email="guest@sub.example.com"}))) { $d.error.message -match "只接受" } "未列出的子域名不能收取注册码"
+    Step "内置备份、快照与恢复"
+    function Invoke-VaultAction($Body) {
+        return Api POST "/api/v1/admin/vault" @("-H","Content-Type: application/json","-d",(JsonBody "vault" $Body))
+    }
+    ExpectStatus "$script:Base/api/v1/admin/vault" 401 "无会话不能查看备份"
+    ExpectJson (Invoke-VaultAction @{action="plan";plan=@{job="db-snapshot";enabled=$false;hour=2;minute=15;keep=3;targets=@()}}) { $d.data.ok } "保存数据库快照计划"
+    ExpectJson (Api GET "/api/v1/admin/vault") { ($d.data.plans | Where-Object job -eq "db-snapshot").minute -eq 15 } "读取内置计划"
+    ExpectJson (Invoke-VaultAction @{action="run";job="db-snapshot"}) { $d.data.version.rows -gt 0 } "创建数据库快照"
+    foreach ($job in @("logs","sessions")) {
+        $result = Invoke-VaultAction @{action="run";job=$job}
+        ExpectJson $result { $d.data.version.rows -gt 0 } "独立归档 $job"
+        $id = ($result | ConvertFrom-Json).data.version.id
+        $records = Api GET "/api/v1/admin/vault/$id/download"
+        if (!$records -or $records -match 'token_hash|password_hash|csrf_token' -or $records -notmatch 'created_at') { throw "归档字段错误" }
+    }
+    if ($Backup) {
+        $result = Invoke-VaultAction @{action="run";job="site-backup"}
+        ExpectJson $result { $d.data.version.bytes -gt 0 } "真实全站备份"
+        $id = ($result | ConvertFrom-Json).data.version.id
+        $archive = Join-Path $work "export.pxb"
+        Api GET "/api/v1/admin/vault/$id/download" @("-o",$archive) | Out-Null
+        $token = [guid]::NewGuid().ToString("N")
+        ExpectJson (Api POST "/api/v1/admin/vault/import/$token/0/1" @("-F","file=@$archive")) { $d.data.version.id -eq $id } "导出并导入加密包"
+        ExpectJson (Invoke-VaultAction @{action="verify";id=$id}) { $d.data.ok } "校验全站版本"
+        ExpectJson (Invoke-VaultAction @{action="restore";id=$id;password="wrong-password"}) { $d.error } "恢复时复核管理员密码"
+        ExpectJson (Invoke-VaultAction @{action="restore";id=$id;password="Pixora2026Abc"}) { $d.data.ok } "安排重启恢复"
+        ExpectJson (Invoke-VaultAction @{action="cancel"}) { $d.data.ok } "取消待执行恢复"
+        ExpectJson (Invoke-VaultAction @{action="restore";id=$id;password="Pixora2026Abc"}) { $d.data.ok } "重新安排恢复"
+        ExpectJson (Invoke-VaultAction @{action="delete";id=$id}) { $d.error } "阻止删除待恢复版本"
+        $script:server.Kill()
+        $script:server.WaitForExit()
+        $script:server = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError $errLog
+        for ($i=0; $i -lt 60; $i++) {
+            Start-Sleep -Seconds 1
+            if ($script:server.HasExited) { Fail "恢复后进程退出" }
+            if ((& curl.exe -s -o NUL -w "%{http_code}" "$script:Base/healthz") -eq "200") { break }
+        }
+        ExpectJson (Api GET "/api/v1/me") { !$d.data.user } "恢复后原会话失效"
+        $login = Api POST "/api/v1/auth/login" @("-H","Content-Type: application/json","-d",(JsonBody "login" @{email="admin@example.com";password="Pixora2026Abc"}))
+        ExpectJson $login { $d.data.user.email -eq "admin@example.com" } "恢复后登录"
+        $script:Csrf = ($login | ConvertFrom-Json).data.csrf_token
+        ExpectJson (Api GET "/api/v1/admin/jobs/maintenance") { "vault.restore" -in $d.data.history.action } "成功切换到备份并生成保护快照"
+    }
+    $temp = (Invoke-VaultAction @{action="run";job="db-snapshot"} | ConvertFrom-Json).data.version.id
+    ExpectJson (Invoke-VaultAction @{action="delete";id=$temp}) { $d.data.ok } "清理指定本机快照"
+    ExpectJson (Api GET "/api/v1/admin/vault") { $temp -notin $d.data.versions.id } "已删除的快照不再显示"
+    Step "团队图库"
+    ExpectJson (Api PATCH "/api/v1/me" @("-H","Content-Type: application/json","-d",(JsonBody "nickname" @{nickname="星海_测试"}))) { $d.error -eq $null } "更新昵称"
+    ExpectJson (Api GET "/api/v1/me") { $d.data.user.nickname -eq "星海_测试" } "昵称读取"
+    ExpectJson (Api POST "/api/v1/admin/preferences" @("-H","Content-Type: application/json","-d",(JsonBody "prefs" @{about="Pixora";recipient=""}))) { $d.data.ok } "保存站点偏好"
+    ExpectJson (Api GET "/api/v1/site") { $d.data.about -eq "Pixora" } "站点简介"
+    ExpectJson (Api POST "/api/v1/admin/preferences" @("-H","Content-Type: application/json","-d",(JsonBody "mailprefs" @{about="Pixora";recipient="inbox@example.com"}))) { $d.data.ok } "配置意见箱"
+    ExpectJson (Api POST "/api/v1/feedback" @("-H","Content-Type: application/json","-d",(JsonBody "feedback" @{kind="问题反馈";message="测试意见箱排队发送"}))) { $d.error -eq $null -and !$d.data.delivered } "未配置 SMTP 时反馈进入待投递队列"
+    ExpectJson (Api GET "/api/v1/admin/recent") { $d.data.Count -gt 0 } "最近上传"
+    ExpectJson (Api GET "/api/v1/admin/traffic?hours=8760") { $d.data.Count -eq 8760 } "年度流量"
+    ExpectJson (Api POST "/api/v1/admin/jobs/maintenance" @("-H","Content-Type: application/json","-d",(JsonBody "maintenance" @{thumbs=$false;retention=30}))) { $d.data.ok } "保存缩略图和回收站计划"
+    ExpectJson (Api GET "/api/v1/admin/jobs/maintenance") { !$d.data.thumbs -and $d.data.history.Count -gt 0 } "读取内置任务记录"
+    $myId = (Api GET "/api/v1/me" | ConvertFrom-Json).data.user.id
+    $grantTeam = Api POST "/api/v1/team-access" @("-H","Content-Type: application/json","-d",(JsonBody "team-grant" @{action="allocate";user=$myId;slots=1;bytes=1048576}))
+    ExpectJson $grantTeam { $d.data.ok } "授权团队独立空间"
+    $team = Api POST "/api/v1/teams" @("-H","Content-Type: application/json","-d",(JsonBody "team" @{name="工作组";quota_bytes=1048576}))
+    ExpectJson $team { $d.data.id.Length -eq 24 } "创建独立团队"
+    $teamId = ($team | ConvertFrom-Json).data.id
+    $teamPath = "/api/v1/teams/$teamId"
+    $addCopy = Api POST $teamPath @("-H","Content-Type: application/json","-d",(JsonBody "team-add" @{action="add";ids=@($imageId)}))
+    ExpectJson $addCopy { $d.data.added -eq 1 } "从本人图库加入团队"
+    $teamView = Api GET $teamPath
+    ExpectJson $teamView { $d.data.total -eq 1 -and $d.data.used -gt 0 -and $d.data.events.Count -eq 2 } "团队用量与协作记录"
+    $teamBlob = ($teamView | ConvertFrom-Json).data.images[0].id
+    ExpectStatus "$script:Base$teamPath/images/$teamBlob" 401 "团队原图需要登录"
+    $renameCopy = Api POST $teamPath @("-H","Content-Type: application/json","-d",(JsonBody "team-rename" @{action="rename";blob_id=$teamBlob;title="team.png"}))
+    ExpectJson (Api GET $teamPath) { $d.data.images[0].title -eq "team.png" } "修改团队图片名称"
+    $removeCopy = Api POST $teamPath @("-H","Content-Type: application/json","-d",(JsonBody "team-remove" @{action="delete";blob_id=$teamBlob}))
+    ExpectJson (Api GET $teamPath) { $d.data.total -eq 0 -and $d.data.used -eq 0 } "移除团队副本归还额度"
+    $dissolve = Api POST $teamPath @("-H","Content-Type: application/json","-d",(JsonBody "team-close" @{action="dissolve"}))
+    ExpectJson $dissolve { $d.data.ok } "解散空团队"
     $pre2 = Api POST "/api/v1/blobs/exists" @("-H", "Content-Type: application/json",
         "-d", (JsonBody "pre2" @{ hashes = @($hash) }))
     ExpectJson $pre2 { @($d.data.exist).Count -eq 1 } "预检报告文件已存在"
@@ -334,10 +442,10 @@ try {
     ExpectStatus "$script:Base$urlPath" 200 "直链返回 200"
 
     $headers = HttpText @("-D", "-", "-o", "NUL", "$script:Base$urlPath")
-    if ($headers -notmatch "immutable") { Fail "直链缺少 immutable 缓存头" }
+    if ($headers -notmatch "cache-control: public, no-cache, must-revalidate") { Fail "公开直链缺少缓存重验证要求" }
     if ($headers -notmatch "nosniff") { Fail "直链缺少 nosniff" }
     if ($headers -notmatch $hash) { Fail "直链 ETag 不等于内容哈希" }
-    Ok "直链响应头正确（immutable / nosniff / ETag）"
+    Ok "直链响应头正确（重验证 / nosniff / ETag）"
 
     $downloaded = Join-Path $work "downloaded.png"
     & curl.exe -s -o $downloaded "$script:Base$urlPath" | Out-Null
@@ -486,6 +594,12 @@ try {
     Ok "彻底删除后物理文件已回收"
 
     Step "管理后台"
+    ExpectStatus "$script:Base/api/v1/admin/hooks" 401 "扩展管理需要登录"
+    ExpectJson (Api GET "/api/v1/admin/hooks") { $d.data.topics.Count -eq 5 -and $d.data.deliveries.Count -eq 0 } "未配置接收端时不投递"
+    $unknownHook = Api POST "/api/v1/admin/hooks" @("-H","Content-Type: application/json","-d",(JsonBody "unknown-hook" @{action="subscribe";destination="unknown";topic="image.created";enabled=$true}))
+    ExpectJson $unknownHook { $null -ne $d.error } "未登记的接收端不能订阅"
+    ExpectStatus "$script:Base/api/v1/admin/backup" 401 "备份状态需要鉴权"
+    ExpectJson (Api GET "/api/v1/admin/backup") { ($Backup -and $d.data.state -eq "ok" -and $d.data.size_bytes -gt 0) -or (-not $Backup -and $d.data.state -eq "unknown") } "管理员查看备份状态"
     ExpectJson (Api GET "/api/v1/admin/stats") { $d.data.user_total -ge 1 } "管理概览"
     ExpectJson (Api GET "/api/v1/admin/storage") { $d.data.default_driver -eq "local" } "存储总览：默认驱动"
     ExpectJson (Api GET "/api/v1/admin/storage") { $d.data.paths.upload_prefix -eq "images" } "存储总览：直链前缀"
@@ -531,10 +645,27 @@ try {
         "-d", (JsonBody "newlogin" @{ email = "smoke-user@example.com"; password = "SmokeUser2026Abc" }))
     ExpectJson $newLogin { $d.data.user.email -eq "smoke-user@example.com" } "新账号能登录（邮箱已激活）"
 
+    Step "用户组与配额策略"
+    $groupPolicy = @{ name = "smoke"; quota_cap = 1024; allow_upload = $true; allow_share = $false; allow_token = $false }
+    $createdGroup = Api POST "/api/v1/admin/groups" @("-H", "Content-Type: application/json", "-d", (JsonBody "group" $groupPolicy))
+    ExpectJson $createdGroup { $d.data -gt 0 } "创建用户组"
+    $groupId = ($createdGroup | ConvertFrom-Json).data
+    $groupPolicy.quota_cap = 2048
+    $updateGroup = Api PUT "/api/v1/admin/groups/$groupId" @("-H", "Content-Type: application/json", "-d", (JsonBody "group-edit" $groupPolicy))
+    ExpectJson $updateGroup { $d.data -eq $groupId } "调整组配额"
+    $member = Api PUT "/api/v1/admin/users/$newId/group" @("-H", "Content-Type: application/json", "-d", (JsonBody "member" @{ group_id = $groupId }))
+    ExpectJson $member { $null -eq $d.error } "用户加入组"
+    ExpectJson (Api GET "/api/v1/admin/groups") { $d.data[0].members -eq 1 -and $d.data[0].quota_cap -eq 2048 } "成员数和组上限"
+    ExpectJson (Api GET "/api/v1/admin/users?group_id=$groupId") { $d.meta.total -eq 1 -and $d.data[0].group_id -eq $groupId } "按用户组筛选"
+    ExpectJson (Api GET "/api/v1/admin/users?group_id=$groupId&usage=near_quota") { $d.meta.total -eq 0 } "容量预警排除未使用空间的组成员"
+    ExpectJson (Api DELETE "/api/v1/admin/groups/$groupId") { $d.error.code -eq "CONFLICT" } "不能删除非空组"
+
     $promoted = Api PATCH "/api/v1/admin/users/$newId" @("-H", "Content-Type: application/json",
         "-d", (JsonBody "promote" @{ role = "admin" }))
     ExpectJson $promoted { $d.data.user.role -eq "admin" } "普通用户提为管理员"
 
+    ExpectJson (Api DELETE "/api/v1/admin/groups/$groupId") { $null -eq $d.error } "提权后解除分组并可删除空组"
+    ExpectJson (Api GET "/api/v1/admin/groups") { @($d.data).Count -eq 0 } "空组已删除"
     $demoted = Api PATCH "/api/v1/admin/users/$newId" @("-H", "Content-Type: application/json",
         "-d", (JsonBody "demote" @{ role = "user" }))
     ExpectJson $demoted { $d.data.user.role -eq "user" } "管理员降回普通用户"
@@ -578,5 +709,11 @@ try {
     Write-Host "`n$_" -ForegroundColor Red
     exit 1
 } finally {
+    foreach ($entry in (Get-ChildItem Env: | Where-Object { $_.Name -like "PIXORA_*" -or $_.Name -eq "RUST_LOG" })) {
+        [Environment]::SetEnvironmentVariable($entry.Name, $null, "Process")
+    }
+    foreach ($entry in $previousEnvironment.GetEnumerator()) {
+        [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, "Process")
+    }
     Cleanup
 }

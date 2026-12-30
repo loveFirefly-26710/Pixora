@@ -13,6 +13,8 @@ pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod groups;
+pub mod hooks;
 pub mod guest;
 pub mod identities;
 pub mod images;
@@ -28,6 +30,7 @@ pub mod quota;
 pub mod ratelimit;
 pub mod settings;
 pub mod stats;
+pub mod traffic;
 pub mod storage_svc;
 pub mod terms;
 /// 测试脚手架（只在 `cfg(test)` 下编译）
@@ -52,6 +55,8 @@ use crate::storage_svc::StorageService;
 
 /// 应用上下文。
 pub struct AppState {
+    pub hooks: hooks::Hooks,
+    pub traffic: Arc<traffic::Traffic>,
     pub config: Arc<Config>,
     pub repo: Repo,
     pub settings: Settings,
@@ -161,6 +166,8 @@ impl AppState {
             ip_guard,
             mailer: RwLock::new(None),
             mailer_problem: RwLock::new(None),
+            hooks: hooks::Hooks::from_env()?,
+            traffic: Arc::new(traffic::Traffic::new()?),
             gc_notify: tokio::sync::Notify::new(),
             http,
             proxy,
@@ -185,13 +192,16 @@ impl AppState {
         {
             tracing::warn!(error = %err, "内置一次性邮箱清单写入失败，反垃圾第一层暂不可用");
         }
-        // 未安装时公开的安装向导必须先拿到口令；否则谁先访问谁就能建管理员。
-        // 口令来自环境变量或数据目录里的 install.token，这里只在未安装时打印。
-        if !state.settings.is_installed().await.unwrap_or(false) {
+        // 只记录口令来源。安装口令无效时禁止打开安装向导，已安装的只读站点不受影响。
+        if !state.settings.is_installed().await? {
+            if state.config.install_token.trim().is_empty() {
+                return Err(AppError::Config(
+                    "首次安装需要 PIXORA_INSTALL_TOKEN 或可读写的数据目录，请检查 install.token".into(),
+                ));
+            }
             tracing::warn!(
-                install_token = %state.config.install_token,
                 source = %state.config.install_token_source,
-                "实例尚未安装：访问 /#/install 需要安装口令；口令也会写入数据目录的 install.token"
+                "首次安装请访问 /#/install，按上述来源读取安装口令"
             );
         }
         Ok(state)
@@ -309,15 +319,22 @@ impl AppState {
     /// 换了缩略图的尺寸之后，光靠刷新浏览器拿不到新图——版本号一抬，URL 就变了，
     /// 旧缓存自然让位。服务端只认「有没有 thumb 这个参数」，值本身不重要。
     pub async fn direct_url(&self, sha256: &str, ext: &str, thumb: bool) -> String {
-        let base = self.base_url().await;
-        let prefix = self
-            .settings
-            .site(self.config.base_url.as_deref())
-            .await
-            .map(|site| site.upload_prefix)
-            .unwrap_or_else(|_| settings::defaults::UPLOAD_PREFIX.to_string());
+        let root = self.direct_root().await;
+        Self::image_url(&root, sha256, ext, thumb)
+    }
+
+    pub async fn direct_root(&self) -> String {
+        let site = self.settings.site(self.config.base_url.as_deref()).await.ok();
+        let base = site.as_ref().map(|s| s.base_url.trim_end_matches('/').to_owned())
+            .filter(|url| !url.trim().is_empty()).unwrap_or_else(|| self.config.fallback_base_url());
+        let prefix = site.map(|s| s.upload_prefix)
+            .unwrap_or_else(|| settings::defaults::UPLOAD_PREFIX.to_string());
+        format!("{base}/{prefix}")
+    }
+
+    pub fn image_url(root: &str, sha256: &str, ext: &str, thumb: bool) -> String {
         let suffix = if thumb { "?thumb=2" } else { "" };
-        format!("{base}/{prefix}/{sha256}.{ext}{suffix}")
+        format!("{root}/{sha256}.{ext}{suffix}")
     }
 
     /// 资源归属校验的便捷封装：非管理员只能碰自己的东西。
@@ -375,6 +392,9 @@ impl AppState {
     }
 
     pub async fn shutdown(&self) {
+        if let Err(e)=self.traffic.persist(self.repo.db()).await {
+            tracing::warn!(error=%e,"停止服务前保存图片流量失败");
+        }
         self.repo.db().close().await;
     }
 }

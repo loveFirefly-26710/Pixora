@@ -165,8 +165,6 @@ pub struct ResetLinkInfo {
 pub struct CodeSent {
     pub expires_in: i64,
     pub resend_after: i64,
-    /// 开发环境（没有 SMTP）下把码带出来，正式环境恒为 None
-    pub debug_code: Option<String>,
 }
 
 /// 注册结果。
@@ -258,7 +256,6 @@ impl AppState {
         Ok(CodeSent {
             expires_in: CODE_TTL_MINUTES * 60,
             resend_after: RESEND_COOLDOWN_SECONDS,
-            debug_code: self.debug_code(&code).await,
         })
     }
 
@@ -342,7 +339,6 @@ impl AppState {
             return Ok(CodeSent {
                 expires_in: CODE_TTL_MINUTES * 60,
                 resend_after: RESEND_COOLDOWN_SECONDS,
-                debug_code: None,
             });
         }
 
@@ -380,7 +376,6 @@ impl AppState {
         Ok(CodeSent {
             expires_in: CODE_TTL_MINUTES * 60,
             resend_after: RESEND_COOLDOWN_SECONDS,
-            debug_code: self.debug_code(&code).await,
         })
     }
 
@@ -781,6 +776,7 @@ impl AppState {
         // Token 不删，靠这里的状态判断实现「暂停即失效、解封即恢复」
         self.ensure_loginable(&user)?;
 
+        self.check_token_access(user.id).await?;
         if record
             .last_used_at
             .map(|at| Utc::now() - at >= chrono::Duration::seconds(TOUCH_INTERVAL_SECONDS))
@@ -1309,6 +1305,7 @@ impl AppState {
         if new_email.eq_ignore_ascii_case(&user.email) {
             return Err(AppError::bad_request("新邮箱与当前邮箱相同，无需更换"));
         }
+        self.ensure_register_domain_allowed(&new_email).await?;
         self.consume_code(&new_email, purpose::CHANGE_EMAIL, code)
             .await?;
         // 发码之后可能被别人抢先占了这个地址，落库前再确认一次
@@ -1406,12 +1403,15 @@ impl AppState {
         ))
     }
 
-    /// 注册域名白名单。没配就放行，配了只收清单里的域名。
+    /// 注册域名白名单。仅放行已明确配置的域名。
     ///
     /// 只挂在注册的两个入口（发验证码、提交注册）。找回密码不看它：
     /// 域名后来被移出白名单的老账号还得能改密码。
     pub(crate) async fn ensure_register_domain_allowed(&self, email: &str) -> Result<()> {
         let site = self.settings.site(self.config.base_url.as_deref()).await?;
+        if site.email_domains.is_empty() {
+            return Err(AppError::forbidden("本站暂未开放自助注册，请联系管理员"));
+        }
         if site.email_domains.allows(email) {
             return Ok(());
         }
@@ -1560,7 +1560,7 @@ impl AppState {
         let outbox_id = self.repo.enqueue_mail(to, template, &vars).await?;
 
         let Some(mailer) = self.mailer() else {
-            tracing::warn!(to, template, "SMTP 未配置，邮件只留在发件箱里");
+            tracing::warn!(mail_id = outbox_id, template, "SMTP 未配置，邮件只留在发件箱里");
             return Ok(MailDelivery {
                 delivered: false,
                 detail: Some("SMTP 未配置，邮件已留在发件箱，配好之后会自动投递".into()),
@@ -1592,28 +1592,23 @@ impl AppState {
                 })
             }
             Err(err) => {
-                // 拒收（地址不存在、被对方拉黑）与认证失败是一次性的结论：
-                // 不进重试队列，直接把服务器那句话带到界面上
-                let permanent = err.is_permanent();
-                let next = if permanent {
-                    None
-                } else {
-                    Some(Utc::now() + chrono::Duration::minutes(2))
-                };
+                let delay = crate::mail::retry_delay_minutes(1, err.is_permanent());
+                let next = delay.map(|minutes| Utc::now() + chrono::Duration::minutes(minutes));
                 self.repo
-                    .mark_mail_failed(outbox_id, &err.to_string(), next, permanent)
+                    .mark_mail_failed(outbox_id, err.safe_message(), next, delay.is_none())
                     .await?;
-                if permanent {
-                    tracing::warn!(to, template, error = %err, "邮件被拒收，不再重试");
-                } else {
-                    tracing::warn!(to, template, error = %err, "邮件投递失败，已进入重试队列");
-                }
+                tracing::warn!(
+                    mail_id = outbox_id,
+                    template,
+                    retry = delay.is_some(),
+                    reason = err.safe_message(),
+                    "邮件投递失败"
+                );
                 Ok(MailDelivery {
                     delivered: false,
-                    detail: Some(if permanent {
-                        format!("投递失败：{err}")
-                    } else {
-                        format!("投递失败：{err}。已进入重试队列，配置准确的话几分钟后会自动重发")
+                    detail: Some(match delay {
+                        Some(minutes) => format!("{}系统将在 {minutes} 分钟后自动重试。", err.safe_message()),
+                        None => err.safe_message().to_string(),
                     }),
                 })
             }
@@ -1935,26 +1930,6 @@ impl AppState {
             .map_err(AppError::Mail)
     }
 
-    /// 没有配置 SMTP 时，把验证码写进日志并把码带出来（仅本地开发）。
-    /// 验证码回显。只在显式开了 `PIXORA_DEV_RETURN_CODES=1` 时回显给接口。
-    ///
-    /// 原来只要「没有可用邮件通道」就回显，这有个真实的坑：管理员把 SMTP 配了一半
-    /// （填了服务器和密码，漏了发信地址），邮件发不出去，接口却把验证码返回给任何人——
-    /// 于是别人可以用受害者的邮箱把账号建出来。现在默认只写服务端日志。
-    async fn debug_code(&self, code: &str) -> Option<String> {
-        if self.mailer().is_some() {
-            return None;
-        }
-        tracing::info!(code, "未配置 SMTP：验证码写在这里，本机开发直接用它");
-        if self.config.dev_return_codes {
-            tracing::warn!(
-                "PIXORA_DEV_RETURN_CODES 已开启：验证码会出现在接口响应里，请勿用于对外环境"
-            );
-            return Some(code.to_string());
-        }
-        None
-    }
-
     /// 同 IP 失败次数达到阈值就自动临时封禁。
     async fn register_ip_failure(&self, ip: Option<&str>, action: &str) {
         match self.ip_guard.record_failure(ip, action).await {
@@ -2210,6 +2185,7 @@ mod tests {
         let state = crate::tests_support::test_state(&dir).await;
         let device = DeviceInfo::default();
 
+        state.settings.set(crate::settings::keys::REGISTER_EMAIL_DOMAINS,"example.com").await.unwrap();
         // 口令得是真的：这一步就是要验它
         let user = state
             .repo
@@ -2282,8 +2258,7 @@ mod tests {
             .account_log(
                 &crate::account_log::AccountLogFilter {
                     action: Some(actions::ACCOUNT_EMAIL_CHANGE.to_string()),
-                    uid: None,
-                    query: None,
+                    ..Default::default()
                 },
                 pixora_repo::PageRequest {
                     page: 1,

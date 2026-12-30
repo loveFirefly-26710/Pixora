@@ -52,7 +52,6 @@ pub fn test_config(dir: &TempDir) -> Config {
         accel_prefix: None,
         secure_cookies: false,
         samesite: crate::config::SameSite::Lax,
-        dev_return_codes: false,
         log_level: "warn".into(),
     }
 }

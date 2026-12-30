@@ -1,3 +1,6 @@
+import {accountLabel as displayOwner} from "../core/state";
+import {albumTree, destinations, type AlbumNode} from "../core/album-tree";
+import {shareImages} from "./sharing";
 /**
  * 相册管理（`#/albums/manage`）。
  *
@@ -12,7 +15,7 @@
 import { ApiError, request, requestPage } from "../core/api";
 import { h, mount } from "../core/dom";
 import { formatBytes, formatDateTime, formatNumber } from "../core/format";
-import { confirmDanger, confirmDialog, promptDialog } from "../core/modal";
+import { openModal, confirmDanger, confirmDialog, promptDialog } from "../core/modal";
 import { navigate, type PageContext } from "../core/router";
 import { getState, isAdmin, setViewingUid } from "../core/state";
 import { toastError, toastOk } from "../core/toast";
@@ -37,8 +40,8 @@ export async function render(ctx: PageContext): Promise<void> {
       pageHead(
         "相册管理",
         readOnly
-          ? "正在查看其他用户的相册：这一页只读。"
-          : "改名、改可见性、调顺序、删相册。删除相册会把相册与其中的图片一起移入回收站，保留期内可整份恢复。",
+          ? "正在查看其他用户的相册，仅可浏览。"
+          : "相册最多嵌套 8 层，可见性和分享范围只对当前层生效。删除相册后，直属子相册会移到顶层。",
       ),
       readOnly
         ? null
@@ -89,10 +92,10 @@ function buildViewBanner(uid: string): HTMLElement {
   );
   const label = banner.querySelector("b");
   if (!label) return banner;
-  void requestPage<AdminUserRow>("/admin/users", { query: { query: uid, per_page: 1 } })
+  void requestPage<AdminUserRow>("/admin/users", { query: { query: uid, per_page: 20 } })
     .then((page) => {
-      const row = page.items.find((entry) => entry.uid === uid) ?? page.items[0];
-      if (row?.email) label.textContent = `正在查看用户 u_${uid}（${row.email}）的空间`;
+      const row = page.items.find((entry) => entry.uid === uid);
+      if (row?.email) label.textContent = `正在查看用户 ${displayOwner(row)}的空间`;
     })
     .catch(() => {});
   return banner;
@@ -106,7 +109,7 @@ function renderList(host: HTMLElement, data: AlbumList, readOnly: boolean, reloa
     return;
   }
 
-  const sorted = [...data.albums].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
+  const nodes = albumTree(data.albums);
   host.replaceChildren(
     h(
       "div.table-wrap",
@@ -131,8 +134,8 @@ function renderList(host: HTMLElement, data: AlbumList, readOnly: boolean, reloa
         h(
           "tbody",
           null,
-          ...sorted.map((album, index) =>
-            albumRow(album, index, sorted, readOnly, reload),
+          ...nodes.map(node =>
+            albumRow(node, nodes, readOnly, reload),
           ),
         ),
       ),
@@ -141,12 +144,13 @@ function renderList(host: HTMLElement, data: AlbumList, readOnly: boolean, reloa
 }
 
 function albumRow(
-  album: Album,
-  index: number,
-  sorted: Album[],
+  node: AlbumNode,
+  nodes: AlbumNode[],
   readOnly: boolean,
   reload: Reload,
 ): HTMLElement {
+  const {album, siblings:sorted, depth, path}=node;
+  const index=sorted.indexOf(album);
   const isDefault = album.slug === "default";
   const actions = h("div.flexline", { style: { gap: "6px", flexWrap: "wrap" } });
 
@@ -171,6 +175,12 @@ function albumRow(
   }
 
   if (!readOnly) {
+    if (album.image_count > 0) {
+      actions.append(h("button.btn.sm", {
+        type: "button", text: "分享相册",
+        on: { click: () => shareImages([], album) },
+      }));
+    }
     const rename = h("button.btn.sm", { type: "button", text: "改名" });
     rename.addEventListener("click", () => void renameAlbum(album, reload));
     const visibility = h("button.btn.sm", {
@@ -179,6 +189,12 @@ function albumRow(
     });
     visibility.addEventListener("click", () => void toggleVisibility(album, reload));
     actions.append(rename, visibility);
+    if (depth < 7) actions.append(h("button.btn.sm", {
+      type:"button", text:"新建子相册", on:{click:()=>void createAlbum(reload,album)}
+    }));
+    if (!isDefault) actions.append(h("button.btn.sm", {
+      type:"button", text:"移动相册", on:{click:()=>chooseParent(album,nodes,reload)}
+    }));
 
     // 排序：与相邻一项交换。默认相册也允许挪：给它单开一套规则
     // （比如钉死在第一位）只会让人问「为什么这一行没有箭头」
@@ -212,10 +228,10 @@ function albumRow(
     h(
       "td",
       { "data-label": "相册" },
-      h("b", { text: album.name }),
+      h("b", { text: (depth?"↳ ":"")+album.name, title:path, style:{paddingInlineStart:depth*12+"px"} }),
       isDefault ? h("span.tag", { title: "上传不指定相册时的落点", text: "默认" }) : null,
       album.description ? h("div.tip", { text: album.description }) : null,
-      h("div.tip", { text: `/${album.slug}` }),
+      h("div.tip", { text: depth ? path : `/${album.slug}` }),
     ),
     h("td", { "data-label": "图片", class: "hide-md", text: formatNumber(album.image_count) }),
     h("td", { "data-label": "占用", class: "hide-md", text: formatBytes(album.bytes) }),
@@ -232,16 +248,35 @@ function albumRow(
   );
 }
 
-async function createAlbum(reload: Reload): Promise<void> {
+function chooseParent(album: Album, nodes: AlbumNode[], reload: Reload) {
+  const target=h("select.f", {"aria-label":"目标相册"},
+    h("option",{value:"0",text:"顶层"}),
+    ...destinations(nodes,album.id).map(n=>h("option",{value:String(n.album.id),text:n.path})));
+  target.value=String(album.parent_id??0);
+  const move=h("button.btn.pri",{type:"button",text:"确认移动"});
+  const dialog=openModal({title:"移动「"+album.name+"」",body:[
+    h("label.fld",null,"目标位置",target),
+    h("p.tip",{text:"下级相册一起移动，图片直链和公开范围不变。"})
+  ],footer:[move]});
+  move.onclick=async()=>{
+    move.disabled=true;
+    try{
+      await request("/albums/"+album.id+"/parent",{method:"PATCH",json:{parent_id:Number(target.value)}});
+      dialog.close();toastOk("已移动相册");await reload();
+    }catch(error){toastError(error)}finally{move.disabled=false}
+  };
+}
+
+async function createAlbum(reload: Reload, parent?: Album): Promise<void> {
   const name = await promptDialog({
-    title: "新建相册",
+    title: parent ? "在「"+parent.name+"」中创建子相册" : "新建相册",
     label: "相册名称",
     placeholder: "例如：旅行",
     hint: "slug 会按名称自动生成，重名时会提示冲突。",
   });
   if (!name) return;
   try {
-    await request("/albums", { json: { name } });
+    await request("/albums", { json: { name, parent_id:parent?.id } });
     toastOk(`已创建相册「${name}」`);
     await reload();
   } catch (err) {
@@ -364,8 +399,8 @@ async function deleteAlbum(album: Album, reload: Reload): Promise<void> {
   const ok = await confirmDanger(
     "移到回收站",
     retention > 0
-      ? `把「${album.name}」移到回收站？${detail}${retention} 天内可以整份恢复。`
-      : `回收站已关闭，这一步会彻底删除「${album.name}」。${detail}`,
+      ? `把「${album.name}」移到回收站？子相册将移到顶层。${detail}${retention} 天内可以整份恢复。`
+      : `回收站已关闭，这一步会彻底删除「${album.name}」。子相册将移到顶层。${detail}`,
     "移到回收站",
   );
   if (!ok) return;

@@ -52,10 +52,11 @@ pub mod keys {
     pub const ANNOUNCEMENT_STARTS_AT: &str = "site.announcement_starts_at";
     pub const ANNOUNCEMENT_ENDS_AT: &str = "site.announcement_ends_at";
     pub const REGISTER_ENABLED: &str = "register.enabled";
-    /// 允许注册的邮箱域名白名单，逗号分隔；空 = 不限域名。子域自动算命中
+    /// 允许注册的邮箱域名白名单，逗号分隔；空清单拒绝自助注册，仅允许精确域名
     pub const REGISTER_EMAIL_DOMAINS: &str = "register.email_domains";
     pub const REGISTER_AUTO_CLOSE_ON: &str = "register.auto_close_on";
     pub const REGISTER_AUTO_CLOSE_OFF: &str = "register.auto_close_off";
+    pub const SITE_MODE: &str = "site.mode";
     pub const PLAZA_PUBLIC: &str = "plaza.public";
     /// 广场网格列数（界面上的图大小就由它决定）
     pub const PLAZA_GRID_COLUMNS: &str = "plaza.grid_columns";
@@ -145,8 +146,14 @@ pub mod keys {
     /// `single` / `slideshow` / `random`
     pub const APPEARANCE_BACKGROUND_MODE: &str = "appearance.background_mode";
     pub const APPEARANCE_BACKGROUND_INTERVAL: &str = "appearance.background_interval";
-    /// 移动端背景图：结构同 `APPEARANCE_BACKGROUNDS`，为空时沿用桌面端那一组
+    /// 移动端背景图：结构同 `APPEARANCE_BACKGROUNDS`，为空就是手机上没有壁纸
     pub const APPEARANCE_BACKGROUNDS_MOBILE: &str = "appearance.backgrounds_mobile";
+    /// 暗色主题专用的桌面端背景。为空就是暗色下没有壁纸
+    pub const APPEARANCE_BACKGROUNDS_DARK: &str = "appearance.backgrounds_dark";
+    /// 暗色主题专用的移动端背景。为空时先看暗色桌面组，再看亮色移动组
+    pub const APPEARANCE_BACKGROUNDS_MOBILE_DARK: &str = "appearance.backgrounds_mobile_dark";
+    /// 卡片（含表格、侧栏）在壁纸上的不透明度百分比：60–100，越大越好读
+    pub const APPEARANCE_CARD_OPACITY: &str = "appearance.card_opacity";
     /// 随机图来源：`plaza`（本站广场随机图）/ `collection`（公开相册合集）/ `custom`（自定义 API）
     pub const APPEARANCE_BACKGROUND_RANDOM_SOURCE: &str = "appearance.background_random_source";
     /// 随机图来源为 `collection` 时用的合集名（取自首页展示范围里的命名集合）
@@ -167,6 +174,24 @@ pub mod keys {
         "appearance.background_random_albums_mobile";
     pub const APPEARANCE_BACKGROUND_RANDOM_API_MOBILE: &str =
         "appearance.background_random_api_mobile";
+    /// 暗色主题的桌面端随机图配置。结构与亮色那一套相同
+    pub const APPEARANCE_BACKGROUND_RANDOM_SOURCE_DARK: &str =
+        "appearance.background_random_source_dark";
+    pub const APPEARANCE_BACKGROUND_RANDOM_COLLECTION_DARK: &str =
+        "appearance.background_random_collection_dark";
+    pub const APPEARANCE_BACKGROUND_RANDOM_ALBUMS_DARK: &str =
+        "appearance.background_random_albums_dark";
+    pub const APPEARANCE_BACKGROUND_RANDOM_API_DARK: &str =
+        "appearance.background_random_api_dark";
+    /// 暗色主题的移动端随机图配置
+    pub const APPEARANCE_BACKGROUND_RANDOM_SOURCE_MOBILE_DARK: &str =
+        "appearance.background_random_source_mobile_dark";
+    pub const APPEARANCE_BACKGROUND_RANDOM_COLLECTION_MOBILE_DARK: &str =
+        "appearance.background_random_collection_mobile_dark";
+    pub const APPEARANCE_BACKGROUND_RANDOM_ALBUMS_MOBILE_DARK: &str =
+        "appearance.background_random_albums_mobile_dark";
+    pub const APPEARANCE_BACKGROUND_RANDOM_API_MOBILE_DARK: &str =
+        "appearance.background_random_api_mobile_dark";
     /// 多图上传的资产键前缀；完整键是 `config:background:<id>`
     pub const BACKGROUND_ASSET_PREFIX: &str = "config:background:";
     pub const BACKGROUND_PUBLIC_PREFIX: &str = "/api/v1/site/background/";
@@ -306,6 +331,11 @@ pub mod defaults {
     pub const BACKGROUND_INTERVAL: i64 = 12;
     pub const BACKGROUND_INTERVAL_MIN: i64 = 3;
     pub const BACKGROUND_INTERVAL_MAX: i64 = 3600;
+    /// 卡片在壁纸上的不透明度（百分比）。94 是「几乎不透、还能看出一点纹理」
+    pub const CARD_OPACITY: i64 = 94;
+    /// 下限是 0。调到全透明是管理员自己的选择，界面上写清了会看不清字
+    pub const CARD_OPACITY_MIN: i64 = 0;
+    pub const CARD_OPACITY_MAX: i64 = 100;
     pub const MAINTENANCE_MESSAGE: &str = "站点正在维护，暂时只能浏览公开图片。";
     pub const FROM_NAME: &str = "Pixora 管理团队";
     pub const SMTP_HOST: &str = "smtp.qiye.aliyun.com";
@@ -319,6 +349,7 @@ pub struct SiteSettings {
     pub name: String,
     pub base_url: String,
     pub upload_prefix: String,
+    pub site_mode: String,
     pub plaza_public: bool,
     pub require_login_to_upload: bool,
     pub register_enabled: bool,
@@ -334,8 +365,14 @@ pub struct SiteSettings {
     pub email_domains: RegisterDomains,
     /// 背景图公开地址（已经解析成浏览器能直接用的地址）
     pub background_urls: Vec<String>,
-    /// 移动端背景图（空 = 沿用 `background_urls`）
+    /// 移动端背景图（空 = 手机上没有壁纸）
     pub background_urls_mobile: Vec<String>,
+    /// 暗色主题的桌面端背景图（空 = 暗色下没有壁纸）
+    pub background_urls_dark: Vec<String>,
+    /// 暗色主题的移动端背景图（空 = 暗色手机上没有壁纸）
+    pub background_urls_mobile_dark: Vec<String>,
+    /// 壁纸上卡片的不透明度百分比
+    pub card_opacity: i64,
     pub background_opacity: f64,
     pub background_blur: i64,
     pub background_mode: String,
@@ -400,44 +437,53 @@ impl AnnouncementSettings {
 pub struct AppearanceSettings {
     /// 桌面端背景图（存储形态：外链、`asset` 或 `asset:<id>`）
     pub backgrounds: Vec<String>,
-    /// 移动端背景图。空数组表示沿用桌面端那一组
+    /// 移动端背景图。空数组表示手机上没有壁纸
     pub backgrounds_mobile: Vec<String>,
+    /// 暗色主题专用的桌面端背景图。空数组表示暗色下没有壁纸
+    pub backgrounds_dark: Vec<String>,
+    /// 暗色主题专用的移动端背景图。空数组表示暗色手机上没有壁纸
+    pub backgrounds_mobile_dark: Vec<String>,
+    /// 壁纸上卡片的不透明度（百分比）
+    pub card_opacity: i64,
     pub opacity: f64,
     pub blur: i64,
     pub mode: String,
     pub interval: i64,
-    /// 随机图来源：plaza / collection / custom
-    pub random_source: String,
-    /// 合集名（random_source = collection 时有效）
-    pub random_collection: String,
-    /// 自定义随机图 API 地址（random_source = custom 时有效）
-    pub random_api: String,
-    /// 手动勾选的公开相册（random_source = collection 时有效，优先于命名集合）
-    pub random_albums: Vec<i64>,
-    /// 移动端的随机图来源。没设过按 plaza 算，跟桌面端互不影响
-    pub random_source_mobile: String,
-    pub random_collection_mobile: String,
-    pub random_albums_mobile: Vec<i64>,
-    pub random_api_mobile: String,
+    /// 亮色主题、桌面端的随机图配置
+    pub random_light: RandomPick,
+    /// 亮色主题、移动端
+    pub random_light_mobile: RandomPick,
+    /// 暗色主题、桌面端
+    pub random_dark: RandomPick,
+    /// 暗色主题、移动端
+    pub random_dark_mobile: RandomPick,
+}
+
+/// 一套随机图来源。
+///
+/// `source` 为空就是没设置，那一组不出随机图，页面停在纯色背景上。
+/// 四组（亮/暗 × 桌面/移动）各存各的。
+#[derive(Debug, Clone, Default)]
+pub struct RandomPick {
+    /// plaza / collection / custom；空 = 不设置
+    pub source: String,
+    /// 合集名（source = collection 时有效）
+    pub collection: String,
+    /// 手动勾选的公开相册（source = collection 时有效，优先于命名集合）
+    pub albums: Vec<i64>,
+    /// 自定义随机图 API 地址（source = custom 时有效）
+    pub api: String,
 }
 
 impl AppearanceSettings {
-    /// 某一端实际生效的随机图配置。两端各一份，谁也不跟谁走。
-    pub fn random_for(&self, mobile: bool) -> (String, String, Vec<i64>, String) {
-        if mobile {
-            return (
-                self.random_source_mobile.clone(),
-                self.random_collection_mobile.clone(),
-                self.random_albums_mobile.clone(),
-                self.random_api_mobile.clone(),
-            );
+    /// 当前设备和主题该用哪一组随机图配置。
+    pub fn random_for(&self, mobile: bool, dark: bool) -> &RandomPick {
+        match (mobile, dark) {
+            (false, false) => &self.random_light,
+            (true, false) => &self.random_light_mobile,
+            (false, true) => &self.random_dark,
+            (true, true) => &self.random_dark_mobile,
         }
-        (
-            self.random_source.clone(),
-            self.random_collection.clone(),
-            self.random_albums.clone(),
-            self.random_api.clone(),
-        )
     }
 }
 
@@ -467,34 +513,30 @@ pub struct MusicSettings {
 
 /// 允许注册的邮箱域名白名单。
 ///
-/// 空清单就是「不限域名」，保持原样；填了之后只收清单里的域名，
-/// 别的邮箱在发验证码那一步就被挡回去。子域算命中：清单里写
-/// `example.com`，`mail.example.com` 也能注册——填的人想的是「这个域」，
-/// 不是某一个主机名。
+/// 仅允许显式配置的域名。空清单与无效配置均拒绝自助注册。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegisterDomains {
     domains: Vec<String>,
 }
 
 impl RegisterDomains {
-    /// 从逗号（或空白）分隔的文本解析。允许写成 `@example.com` 的样子，
-    /// 顺手小写、去重、丢掉明显不是域名的项（没有点的、带空格的）。
-    pub fn parse(raw: Option<&str>) -> Self {
-        let mut domains: Vec<String> = Vec::new();
-        for piece in raw.unwrap_or("").split([',', ';', '\n', ' ']) {
-            let cleaned = piece
-                .trim()
-                .trim_start_matches('@')
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            if cleaned.is_empty() || !cleaned.contains('.') {
-                continue;
+    pub fn checked(raw: &str) -> Option<Self> {
+        let mut domains = Vec::new();
+        for piece in raw.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；')).filter(|v| !v.is_empty()) {
+            let domain = piece.strip_prefix('@').unwrap_or(piece).to_ascii_lowercase();
+            if domain.len() > 253 || !domain.contains('.') || domain.split('.').any(|label|
+                label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') ||
+                !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+                return None;
             }
-            if !domains.contains(&cleaned) {
-                domains.push(cleaned);
-            }
+            if !domains.contains(&domain) { domains.push(domain); }
+            if domains.len() > 100 { return None; }
         }
-        Self { domains }
+        Some(Self { domains })
+    }
+
+    pub fn parse(raw: Option<&str>) -> Self {
+        Self::checked(raw.unwrap_or_default()).unwrap_or_default()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -505,21 +547,10 @@ impl RegisterDomains {
         &self.domains
     }
 
-    /// 这个邮箱的域名在清单里吗？清单为空时一律放行。
     pub fn allows(&self, email: &str) -> bool {
-        if self.domains.is_empty() {
-            return true;
-        }
-        let Some(domain) = email.rsplit('@').next() else {
-            return false;
-        };
-        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        if domain.is_empty() {
-            return false;
-        }
-        self.domains
-            .iter()
-            .any(|allowed| domain == *allowed || domain.ends_with(&format!(".{allowed}")))
+        email.split_once('@').is_some_and(|(user, domain)| {
+            !user.is_empty() && self.domains.iter().any(|allowed| domain.eq_ignore_ascii_case(allowed))
+        })
     }
 
     /// 回写成设置值（逗号分隔）。
@@ -647,13 +678,15 @@ pub struct MailSettings {
     pub third_party_set: bool,
 }
 
+type SettingsCache = HashMap<String, (Option<String>, Instant)>;
+
 #[derive(Clone)]
 pub struct Settings {
     repo: Repo,
     master_key: Option<MasterKey>,
     /// 键 → 值 + 写入缓存的时间。`None` 也要缓存：大量可选设置从未写过，
     /// 不缓存「不存在」等于每次仍然查一遍库。
-    cache: Arc<RwLock<HashMap<String, (Option<String>, Instant)>>>,
+    cache: Arc<RwLock<SettingsCache>>,
 }
 
 impl Settings {
@@ -705,6 +738,12 @@ impl Settings {
 
     pub async fn set(&self, name: &str, value: &str) -> Result<()> {
         self.repo.set_setting_plain(name, value).await?;
+        self.cache.write().expect("设置缓存锁不该中毒").remove(name);
+        Ok(())
+    }
+
+    pub async fn save_site_assets(&self, name: &str, entries: &[String]) -> Result<()> {
+        self.repo.save_site_assets(name, entries, keys::BACKGROUND_ASSET_PREFIX).await?;
         self.cache.write().expect("设置缓存锁不该中毒").remove(name);
         Ok(())
     }
@@ -791,6 +830,12 @@ impl Settings {
         let background_urls_mobile = self
             .resolve_background_urls(&appearance.backgrounds_mobile)
             .await?;
+        let background_urls_dark = self
+            .resolve_background_urls(&appearance.backgrounds_dark)
+            .await?;
+        let background_urls_mobile_dark = self
+            .resolve_background_urls(&appearance.backgrounds_mobile_dark)
+            .await?;
         Ok(SiteSettings {
             name: self.string(keys::SITE_NAME, defaults::SITE_NAME).await?,
             // 设置里的地址优先于环境变量？不：环境变量是运维真相，
@@ -805,8 +850,9 @@ impl Settings {
                     .await?;
                 normalize_prefix(&raw)
             },
+            site_mode: self.raw(keys::SITE_MODE).await?.unwrap_or_else(|| "public".into()),
             plaza_public: self.bool(keys::PLAZA_PUBLIC, true).await?,
-            require_login_to_upload: self.bool(keys::UPLOAD_REQUIRE_LOGIN, true).await?,
+            require_login_to_upload: true, // Legacy guest uploads are no longer supported.
             register_enabled: self.bool(keys::REGISTER_ENABLED, true).await?,
             // 库里的值可能被手工改坏：钳在合法区间里再出库，
             // 这样界面永远拿到一个能用的列数
@@ -834,12 +880,17 @@ impl Settings {
             ),
             background_urls,
             background_urls_mobile,
+            background_urls_dark,
+            background_urls_mobile_dark,
+            card_opacity: appearance.card_opacity,
             background_opacity: appearance.opacity,
             background_blur: appearance.blur,
             background_mode: appearance.mode,
             background_interval: appearance.interval,
-            background_random_source: appearance.random_source,
-            background_random_collection: appearance.random_collection,
+            // 老字段保留：报的是亮色 + 桌面端那一套。现在四组各配各的，
+            // 前端不读它，真正取图走 /site/backgrounds/random 的 device+theme
+            background_random_source: appearance.random_light.source.clone(),
+            background_random_collection: appearance.random_light.collection.clone(),
             maintenance,
         })
     }
@@ -962,7 +1013,7 @@ impl Settings {
             _ => dedupe(
                 crate::media::DEFAULT_ENABLED
                     .iter()
-                    .map(|item| crate::media::normalize_ext(*item)),
+                    .map(|item| crate::media::normalize_ext(item)),
             ),
         };
 
@@ -1177,6 +1228,45 @@ impl Settings {
         Ok((all, enabled))
     }
 
+    /// 读一组随机图配置。
+    ///
+    /// 来源只认 plaza / collection / custom，别的值（包括空串）都算没设置，
+    /// 那一组不出随机图，前台停在纯色背景上。
+    async fn random_pick(
+        &self,
+        source_key: &str,
+        collection_key: &str,
+        albums_key: &str,
+        api_key: &str,
+    ) -> Result<RandomPick> {
+        let source = self
+            .string(source_key, "")
+            .await?
+            .trim()
+            .to_ascii_lowercase();
+        let source = match source.as_str() {
+            "plaza" | "collection" | "custom" => source,
+            _ => String::new(),
+        };
+        let collection = self.string(collection_key, "").await?.trim().to_string();
+        let api = self.string(api_key, "").await?.trim().to_string();
+        let albums: Vec<i64> = self
+            .raw(albums_key)
+            .await?
+            .and_then(|raw| serde_json::from_str::<Vec<i64>>(&raw).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| *id > 0)
+            .take(200)
+            .collect();
+        Ok(RandomPick {
+            source,
+            collection,
+            albums,
+            api,
+        })
+    }
+
     /// 后台外观配置的原始值。`backgrounds` 里保留 `asset` / `asset:<id>` 标记，
     /// 方便保存时判断哪些上传资产还要留。
     pub async fn appearance(&self) -> Result<AppearanceSettings> {
@@ -1204,6 +1294,25 @@ impl Settings {
             .unwrap_or_default();
         backgrounds_mobile.retain(|item| !item.trim().is_empty());
         backgrounds_mobile.truncate(60);
+        // 暗色组同理，留空就是这一组没有壁纸
+        let mut backgrounds_dark: Vec<String> = self
+            .raw(keys::APPEARANCE_BACKGROUNDS_DARK)
+            .await?
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default();
+        backgrounds_dark.retain(|item| !item.trim().is_empty());
+        backgrounds_dark.truncate(60);
+        let mut backgrounds_mobile_dark: Vec<String> = self
+            .raw(keys::APPEARANCE_BACKGROUNDS_MOBILE_DARK)
+            .await?
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default();
+        backgrounds_mobile_dark.retain(|item| !item.trim().is_empty());
+        backgrounds_mobile_dark.truncate(60);
+        let card_opacity = self
+            .integer(keys::APPEARANCE_CARD_OPACITY, defaults::CARD_OPACITY)
+            .await?
+            .clamp(defaults::CARD_OPACITY_MIN, defaults::CARD_OPACITY_MAX);
         let opacity = self
             .string(
                 keys::APPEARANCE_BACKGROUND_OPACITY,
@@ -1236,79 +1345,53 @@ impl Settings {
                 defaults::BACKGROUND_INTERVAL_MIN,
                 defaults::BACKGROUND_INTERVAL_MAX,
             );
-        let random_source = self
-            .string(keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE, "plaza")
-            .await?
-            .trim()
-            .to_ascii_lowercase();
-        let random_source = match random_source.as_str() {
-            "collection" | "custom" => random_source,
-            _ => "plaza".to_string(),
-        };
-        let random_collection = self
-            .string(keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION, "")
-            .await?
-            .trim()
-            .to_string();
-        let random_api = self
-            .string(keys::APPEARANCE_BACKGROUND_RANDOM_API, "")
-            .await?
-            .trim()
-            .to_string();
-        let random_albums: Vec<i64> = self
-            .raw(keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS)
-            .await?
-            .and_then(|raw| serde_json::from_str::<Vec<i64>>(&raw).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| *id > 0)
-            .take(200)
-            .collect();
-        // 移动端：来源留空表示没单独设过
-        let random_source_mobile = self
-            .string(keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE_MOBILE, "")
-            .await?
-            .trim()
-            .to_ascii_lowercase();
-        // 没设过就按广场随机图算。这里不做「跟桌面端一样」，两端各配各的
-        let random_source_mobile = match random_source_mobile.as_str() {
-            "collection" | "custom" => random_source_mobile,
-            _ => "plaza".to_string(),
-        };
-        let random_collection_mobile = self
-            .string(keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION_MOBILE, "")
-            .await?
-            .trim()
-            .to_string();
-        let random_api_mobile = self
-            .string(keys::APPEARANCE_BACKGROUND_RANDOM_API_MOBILE, "")
-            .await?
-            .trim()
-            .to_string();
-        let random_albums_mobile: Vec<i64> = self
-            .raw(keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS_MOBILE)
-            .await?
-            .and_then(|raw| serde_json::from_str::<Vec<i64>>(&raw).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| *id > 0)
-            .take(200)
-            .collect();
+        // 四套随机图来源：亮/暗 × 桌面/移动，互不沿袭
+        let random_light = self
+            .random_pick(
+                keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE,
+                keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION,
+                keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS,
+                keys::APPEARANCE_BACKGROUND_RANDOM_API,
+            )
+            .await?;
+        let random_light_mobile = self
+            .random_pick(
+                keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE_MOBILE,
+                keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION_MOBILE,
+                keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS_MOBILE,
+                keys::APPEARANCE_BACKGROUND_RANDOM_API_MOBILE,
+            )
+            .await?;
+        let random_dark = self
+            .random_pick(
+                keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE_DARK,
+                keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION_DARK,
+                keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS_DARK,
+                keys::APPEARANCE_BACKGROUND_RANDOM_API_DARK,
+            )
+            .await?;
+        let random_dark_mobile = self
+            .random_pick(
+                keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE_MOBILE_DARK,
+                keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION_MOBILE_DARK,
+                keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS_MOBILE_DARK,
+                keys::APPEARANCE_BACKGROUND_RANDOM_API_MOBILE_DARK,
+            )
+            .await?;
         Ok(AppearanceSettings {
             backgrounds,
             backgrounds_mobile,
+            backgrounds_dark,
+            backgrounds_mobile_dark,
+            card_opacity,
             opacity,
             blur,
             mode,
             interval,
-            random_source,
-            random_collection,
-            random_api,
-            random_albums,
-            random_source_mobile,
-            random_collection_mobile,
-            random_albums_mobile,
-            random_api_mobile,
+            random_light,
+            random_light_mobile,
+            random_dark,
+            random_dark_mobile,
         })
     }
 
@@ -1328,11 +1411,130 @@ impl Settings {
         self.resolve_background_urls(&appearance.backgrounds).await
     }
 
-    /// 移动端背景图公开地址。没单独配过就返回空数组，由前端回落到桌面端那一组。
+    /// 移动端背景图公开地址。没配过就返回空数组。
     pub async fn background_public_urls_mobile(&self) -> Result<Vec<String>> {
         let appearance = self.appearance().await?;
         self.resolve_background_urls(&appearance.backgrounds_mobile)
             .await
+    }
+
+    /// 暗色主题的桌面端背景图公开地址。没配过就返回空数组。
+    pub async fn background_public_urls_dark(&self) -> Result<Vec<String>> {
+        let appearance = self.appearance().await?;
+        self.resolve_background_urls(&appearance.backgrounds_dark)
+            .await
+    }
+
+    /// 暗色主题的移动端背景图公开地址。没配过就返回空数组。
+    pub async fn background_public_urls_mobile_dark(&self) -> Result<Vec<String>> {
+        let appearance = self.appearance().await?;
+        self.resolve_background_urls(&appearance.backgrounds_mobile_dark)
+            .await
+    }
+
+    /// 相册被删掉之后，把它从「首页展示范围」和各个命名集合里摘出去。
+    ///
+    /// 不摘的话设置会一直指着一个不存在的相册，广场的筛选条件永远匹配不上。
+    pub async fn forget_album(&self, album_id: i64) -> Result<bool> {
+        let mut touched = false;
+
+        if let Some(raw) = self.raw(keys::PLAZA_ALBUM_IDS).await? {
+            let ids = parse_id_list(Some(&raw));
+            if ids.contains(&album_id) {
+                let kept: Vec<i64> = ids.into_iter().filter(|id| *id != album_id).collect();
+                let encoded = kept
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                self.set(keys::PLAZA_ALBUM_IDS, &encoded).await?;
+                touched = true;
+            }
+        }
+
+        let collections = self.plaza_collections().await?;
+        let mut changed = false;
+        let mut next = serde_json::Map::new();
+        for (name, ids) in collections {
+            if ids.contains(&album_id) {
+                changed = true;
+                let kept: Vec<i64> = ids.into_iter().filter(|id| *id != album_id).collect();
+                next.insert(
+                    name,
+                    serde_json::Value::Array(kept.into_iter().map(serde_json::Value::from).collect()),
+                );
+            } else {
+                next.insert(
+                    name,
+                    serde_json::Value::Array(ids.into_iter().map(serde_json::Value::from).collect()),
+                );
+            }
+        }
+        if changed {
+            let encoded =
+                serde_json::to_string(&serde_json::Value::Object(next)).unwrap_or_else(|_| "{}".into());
+            self.set(keys::PLAZA_COLLECTIONS, &encoded).await?;
+            touched = true;
+        }
+
+        Ok(touched)
+    }
+
+    /// 图片被删掉之后，把四组背景里指向它的条目一起摘掉。
+    ///
+    /// 壁纸存的是站内直链（`/images/<sha>.<ext>`），图一删这个地址就 404，
+    /// 背景层要挨个试过去才轮到下一张。`files` 传 `<sha>.<ext>`，
+    /// 返回摘掉的条目数。
+    pub async fn forget_backgrounds(&self, files: &[String]) -> Result<usize> {
+        if files.is_empty() {
+            return Ok(0);
+        }
+        let names: std::collections::HashSet<&str> =
+            files.iter().map(String::as_str).collect();
+        let mut removed = 0usize;
+        for key in [
+            keys::APPEARANCE_BACKGROUNDS,
+            keys::APPEARANCE_BACKGROUNDS_MOBILE,
+            keys::APPEARANCE_BACKGROUNDS_DARK,
+            keys::APPEARANCE_BACKGROUNDS_MOBILE_DARK,
+        ] {
+            let Some(raw) = self.raw(key).await? else {
+                continue;
+            };
+            let Ok(entries) = serde_json::from_str::<Vec<String>>(&raw) else {
+                continue;
+            };
+            let kept: Vec<String> = entries
+                .iter()
+                .filter(|entry| !points_to_image(entry, &names))
+                .cloned()
+                .collect();
+            if kept.len() == entries.len() {
+                continue;
+            }
+            removed += entries.len() - kept.len();
+            let encoded = serde_json::to_string(&kept).unwrap_or_else(|_| "[]".into());
+            self.set(key, &encoded).await?;
+        }
+        if removed > 0 {
+            tracing::info!(removed, "删除的图片被用作壁纸，已从背景设置里摘掉");
+        }
+        Ok(removed)
+    }
+
+    pub const ART_SLOTS: [&'static str; 5] = ["auth", "overview", "team", "plaza", "other"];
+
+    pub async fn page_art(&self) -> Result<serde_json::Value> {
+        let mut images = serde_json::Map::new();
+        for slot in Self::ART_SLOTS {
+            let raw = self.string(&format!("appearance.art.{slot}"), "[]").await?;
+            if let Ok(entries) = serde_json::from_str::<Vec<String>>(&raw) {
+                if let Some(url) = self.resolve_background_urls(&entries).await?.first() {
+                    images.insert(slot.to_string(), serde_json::json!(url));
+                }
+            }
+        }
+        Ok(serde_json::Value::Object(images))
     }
 
     /// 存储形态的背景条目 → 浏览器能直接用的地址。
@@ -1531,6 +1733,16 @@ pub fn normalize_auto_refresh_seconds(value: i64) -> i64 {
     }
 }
 
+/// 背景条目是不是指向某张已经删掉的图。
+///
+/// 只比最后一段文件名（`<sha>.<ext>`）。哈希是 64 位十六进制，站外地址
+/// 碰巧同名的可能性可以忽略；比前缀反而会漏掉改过上传目录的站点。
+fn points_to_image(entry: &str, names: &std::collections::HashSet<&str>) -> bool {
+    let path = entry.split(['?', '#']).next().unwrap_or("");
+    let file = path.rsplit('/').next().unwrap_or("");
+    !file.is_empty() && names.contains(file)
+}
+
 /// 默认音量：缺省或坏值按 0.3，超出 0～1 的夹回边界。
 fn parse_default_volume(raw: Option<&str>) -> f64 {
     raw.and_then(|text| text.trim().parse::<f64>().ok())
@@ -1586,12 +1798,14 @@ mod tests {
         assert!(!empty.is_active(at(21)), "空正文不展示");
     }
 
-    /// 注册域名白名单：空 = 不限，填了按域与子域命中。
+    /// 注册域名白名单：空清单拒绝，子域单独配置。
     #[test]
     fn register_domains_parse_and_match() {
         let empty = RegisterDomains::parse(None);
         assert!(empty.is_empty());
-        assert!(empty.allows("anyone@anywhere.net"), "没配清单就不限域名");
+        assert!(!empty.allows("anyone@anywhere.net"));
+        assert!(RegisterDomains::checked("*.example.org").is_none());
+        assert!(RegisterDomains::checked("me@example.org").is_none());
         assert!(RegisterDomains::parse(Some("   ")).is_empty());
 
         // 写法上宽容一点：@ 前缀、大小写、多余空白、分号分隔
@@ -1601,7 +1815,7 @@ mod tests {
 
         assert!(list.allows("a@example.com"));
         assert!(list.allows("A@EXAMPLE.COM"));
-        assert!(list.allows("b@mail.example.com"), "子域算命中");
+        assert!(!list.allows("b@mail.example.com"));
         assert!(list.allows("c@corp.example.com"));
         assert!(!list.allows("d@example.com.evil.net"), "后缀像但不是子域");
         assert!(!list.allows("e@example.org"));
@@ -1644,6 +1858,21 @@ mod tests {
         assert_eq!(parse_default_volume(Some("1")), 1.0);
         assert_eq!(parse_default_volume(Some("1.5")), 1.0);
         assert_eq!(parse_default_volume(Some("-0.2")), 0.0);
+    }
+
+    #[test]
+    fn background_entries_match_deleted_images() {
+        let names: std::collections::HashSet<&str> =
+            ["abc123.jpg", "def456.png"].into_iter().collect();
+        // 站内直链，带不带查询串都算
+        assert!(points_to_image("/images/abc123.jpg", &names));
+        assert!(points_to_image("/images/abc123.jpg?v=2", &names));
+        assert!(points_to_image("https://cdn.example.org/i/def456.png", &names));
+        // 别的图、上传资产标记、空串都不动
+        assert!(!points_to_image("/images/other.jpg", &names));
+        assert!(!points_to_image("asset:7f3a", &names));
+        assert!(!points_to_image("https://example.org/other.jpg", &names));
+        assert!(!points_to_image("", &names));
     }
 
     #[test]

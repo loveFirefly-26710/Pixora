@@ -1,21 +1,10 @@
-/**
- * 系统设置（`#/admin/settings`）。
- *
- * 站点、上传策略与格式白名单、会话、频率限制与超限处理、缩略图策略、
- * 防盗链、内容审核、邮件与注册验证、外观、用户额度与用量。
- * 路径类配置已经移出这里（改由环境变量注入），别再往回加。
- *
- * 三条保存路径要分清：
- *   - 格式白名单改动走 `POST /admin/settings/formats`，勾选即生效，不参与「保存设置」；
- *   - 频率限制那几张卡片走 `/admin/ratelimit` 与 `/admin/ratelimit/on_breach`；
- *   - 其余都走 `PUT /admin/settings`，只提交页面上真的改过的子对象。
- * 后两条由同一个「保存设置」按钮触发。
- */
-
+import {currentArt} from "../core/state";
+import {formatBytes} from "../core/format";
+import {accountLabel as displayUser} from "../core/state";
+import {preferenceCard} from "../ui/preferences";
 import { ApiError, request, requestPage } from "../core/api";
 import { absUrl } from "../core/config";
 import { h, keepScroll, mount } from "../core/dom";
-import { formatBytes, formatNumber } from "../core/format";
 import { confirmDialog, openModal, promptDialog } from "../core/modal";
 import { openMailTemplates } from "./mail-templates";
 import { loginMethodsCard } from "./login-methods-card";
@@ -26,8 +15,7 @@ import { reloadMusic, syncMusicDefaults } from "../core/music";
 import { openAnnouncementModal } from "../ui/announcement";
 import { BUILTIN_AVATAR } from "../ui/brand";
 import { refreshNav } from "../ui/shell";
-import type { AdminSettings, ImageItem, MusicPlaylist, RateLimitAdmin } from "../core/types";
-import { rateLogsButton, type RateLimitDraft } from "./ratelimit-cards";
+import type { AdminSettings, ImageItem, MusicPlaylist } from "../core/types";
 import type { AnimSelect } from "../ui/widgets";
 import {
   animSelect,
@@ -36,7 +24,6 @@ import {
   cardHead,
   cardNode,
   field,
-  note,
   pageHead,
   qtip,
   select,
@@ -45,28 +32,6 @@ import {
   textarea,
   textInput,
 } from "../ui/widgets";
-
-/**
- * 白名单里可选的格式，与后端的解码器一一对应。
- *
- * 服务端会在 `upload.format_options` 里给一份（含显示名），拿到就用它——
- * 清单的真相在后端，前端写死一份迟早会和新增的格式脱节。
- * JPEG 在库里叫 `jpg`（嗅探与存储都用这个名字），界面显示成 JPEG。
- */
-const FALLBACK_FORMATS: Array<{ ext: string; label: string }> = [
-  { ext: "jpg", label: "JPG" },
-  { ext: "png", label: "PNG" },
-  { ext: "gif", label: "GIF" },
-  { ext: "webp", label: "WEBP" },
-  { ext: "avif", label: "AVIF" },
-  { ext: "heic", label: "HEIC" },
-  { ext: "tiff", label: "TIFF" },
-  { ext: "bmp", label: "BMP" },
-  { ext: "apng", label: "APNG" },
-  { ext: "svg", label: "SVG" },
-  { ext: "jxl", label: "JXL" },
-  { ext: "ico", label: "ICO" },
-];
 
 /** 广场每行几张图。列数越少，单张预览越大。 */
 const GRID_COLUMN_OPTIONS = [
@@ -111,6 +76,7 @@ interface PlazaCollectionDraft {
 interface SettingsDraft {
   siteName: HTMLInputElement;
   baseUrl: HTMLInputElement;
+  siteMode: HTMLSelectElement;
   plazaPublic: boolean;
   plazaColumns: HTMLSelectElement;
   plazaAutoRefresh: HTMLInputElement;
@@ -140,16 +106,10 @@ interface SettingsDraft {
   musicPlatform: HTMLSelectElement;
   musicPlaylistId: HTMLInputElement;
   musicLocalDir: HTMLInputElement;
-  requireLogin: boolean;
   registerEnabled: boolean;
-  /** 允许注册的邮箱域名白名单，逗号分隔；空 = 不限 */
+  /** 允许注册的邮箱域名白名单，逗号分隔；空清单关闭注册 */
   emailDomains: HTMLInputElement;
-  maxFileBytes: HTMLInputElement;
-  maxBatchSize: HTMLInputElement;
-  maxPixels: HTMLInputElement;
-  maxWidth: HTMLInputElement;
-  maxHeight: HTMLInputElement;
-  queueDepth: HTMLInputElement;
+
   sessionIdle: HTMLInputElement;
   sessionAbsolute: HTMLInputElement;
   sessionRemember: HTMLInputElement;
@@ -186,24 +146,26 @@ interface SettingsDraft {
   disposableCheck: boolean;
   mxCheck: boolean;
   thirdPartyCheck: boolean;
-  /** 桌面端背景图（上传后的公开地址） */
+  /** 亮色主题的桌面端背景图（上传后的公开地址） */
   backgrounds: string[];
-  /** 移动端背景图；空数组表示沿用桌面端 */
+  /** 亮色主题的移动端背景图；空数组表示沿用桌面端 */
   backgroundsMobile: string[];
+  /** 暗色主题的桌面端背景图；空数组表示暗色下没有壁纸 */
+  backgroundsDark: string[];
+  /** 暗色主题的移动端背景图；空数组表示暗色手机上没有壁纸 */
+  backgroundsMobileDark: string[];
   backgroundMode: AnimSelect;
-  /** 桌面端随机图配置 */
-  randomDesktop: RandomSourceDraft;
-  /** 移动端随机图配置；来源为空表示跟桌面端一致 */
-  randomMobile: RandomSourceDraft;
+  /** 四组随机图配置：亮/暗 × 桌面/移动，来源为空就是不设置 */
+  randomLight: RandomSourceDraft;
+  randomLightMobile: RandomSourceDraft;
+  randomDark: RandomSourceDraft;
+  randomDarkMobile: RandomSourceDraft;
   backgroundOpacity: HTMLInputElement;
   backgroundBlur: HTMLInputElement;
   backgroundInterval: HTMLInputElement;
-  /** 默认头像合集（上传后的公开地址） */
-  defaultAvatars: string[];
-  /** 用哪个公开相册当头像池；"0" 表示不用 */
-  defaultAvatarAlbum: HTMLSelectElement;
-  /** 格式白名单改一处就提交一次，这里只是当前选中态 */
-  formats: string[];
+  /** 壁纸上卡片的不透明度（百分比） */
+  cardOpacity: HTMLInputElement;
+
 }
 
 /** 加载态。 */
@@ -265,7 +227,8 @@ function unitInput(input: HTMLInputElement, unit: string): HTMLElement {
 export async function render(ctx: PageContext): Promise<void> {
   // 保存设置走的就是这个函数，先把滚动位置记下来
   const restoreScroll = keepScroll();
-  const reload = (): void => void render(ctx);
+  const hash=location.hash;
+  const reload = (): void => {if(location.hash===hash)void render(ctx)};
   // 只有第一次进页面才摆加载占位。重画的时候旧内容还撑着页面高度，
   // 先清空的话文档会矮到一屏以内，滚动位置就被浏览器夹回顶部了
   const firstPaint = !ctx.outlet.hasChildNodes();
@@ -276,19 +239,23 @@ export async function render(ctx: PageContext): Promise<void> {
   }
 
   try {
-    // 频率限制与上传策略已经移到「存储策略」页，这里只拉站点设置
+    // 请求限速和上传限制由各自页面独立加载。
     const data = await request<AdminSettings>("/admin/settings");
-    mount(ctx.outlet, h("div.pad", null, ...view(reload, data)));
+    if(location.hash!==hash)return;
+    mount(ctx.outlet, h("div.pad", null, ...view(reload, data,ctx)));
     restoreScroll();
   } catch (err) {
+    if(location.hash!==hash)return;
     mount(ctx.outlet, h("div.pad", null, errorBlock(err, reload)));
   }
 }
 
-function view(reload: () => void, data: AdminSettings): Node[] {
+function view(reload: () => void, data: AdminSettings,ctx:PageContext): Node[] {
+  if(ctx.path==="/admin/avatars")return avatarSettings(data,reload);
   const draft: SettingsDraft = {
     siteName: textInput({ value: data.site.name }),
     baseUrl: textInput({ value: data.site.base_url, mono: true }),
+    siteMode: select([{value:"personal",label:"私人图床 · 登录后进入我的图片"},{value:"public",label:"公共图床 · 广场与上传"},{value:"gallery",label:"图库展示 · 收起上传面板"}],data.site.site_mode ?? "public"),
     plazaPublic: data.site.plaza_public,
     plazaColumns: select(GRID_COLUMN_OPTIONS, String(data.site.plaza_grid_columns ?? 3)),
     plazaAutoRefresh: textInput({
@@ -373,17 +340,13 @@ function view(reload: () => void, data: AdminSettings): Node[] {
       mono: true,
       placeholder: "例如 /srv/pixora/music 或 D:\\Music",
     }),
-    requireLogin: data.site.require_login_to_upload,
     registerEnabled: data.site.register_enabled,
     emailDomains: textInput({
       value: data.site.email_domains ?? "",
       mono: true,
-      placeholder: "example.com, corp.example.com",
+      placeholder: "qq.com, 163.com, outlook.com",
     }),
-    maxFileBytes: textInput({ value: formatBytes(data.upload.max_file_bytes), mono: true }),
-    maxBatchSize: textInput({ value: String(data.upload.max_batch_size), type: "number", mono: true }),
-    maxPixels: textInput({ value: String(Math.round(data.upload.max_pixels / 10000)), type: "number", mono: true }),
-    queueDepth: textInput({ value: String(data.upload.queue_depth), type: "number", mono: true }),
+
     thumbClient: data.thumb.client,
     thumbFallback: data.thumb.server_fallback,
     smtpHost: textInput({ value: data.mail.smtp_host, mono: true }),
@@ -402,6 +365,8 @@ function view(reload: () => void, data: AdminSettings): Node[] {
     thirdPartyCheck: data.mail.third_party_check,
     backgrounds: [...(data.appearance.backgrounds ?? [])],
     backgroundsMobile: [...(data.appearance.backgrounds_mobile ?? [])],
+    backgroundsDark: [...(data.appearance.backgrounds_dark ?? [])],
+    backgroundsMobileDark: [...(data.appearance.backgrounds_mobile_dark ?? [])],
     backgroundMode: animSelect(
       [
         { value: "single", label: "单图", hint: "只用第一张，适合一张主视觉" },
@@ -410,8 +375,10 @@ function view(reload: () => void, data: AdminSettings): Node[] {
       ],
       data.appearance.background_mode ?? "single",
     ),
-    randomDesktop: randomDraft(data, "desktop"),
-    randomMobile: randomDraft(data, "mobile"),
+    randomLight: randomDraft(data, false, false),
+    randomLightMobile: randomDraft(data, true, false),
+    randomDark: randomDraft(data, false, true),
+    randomDarkMobile: randomDraft(data, true, true),
     backgroundOpacity: (() => {
       const input = h("input", {
         type: "range",
@@ -437,11 +404,15 @@ function view(reload: () => void, data: AdminSettings): Node[] {
       min: "3",
       max: "3600",
     }),
-    defaultAvatars: [...(data.appearance.default_avatars ?? [])],
-    defaultAvatarAlbum: select([{ value: "0", label: "不用相册" }], "0"),
-    formats: [...(data.upload.formats ?? [])],
-    maxWidth: textInput({ value: String(data.upload.max_width ?? 0), type: "number", mono: true }),
-    maxHeight: textInput({ value: String(data.upload.max_height ?? 0), type: "number", mono: true }),
+    cardOpacity: h("input", {
+      type: "range",
+      min: "0",
+      max: "100",
+      step: "1",
+      value: String(data.appearance.card_opacity ?? 94),
+      "aria-label": "卡片不透明度",
+    }),
+
     sessionIdle: textInput({
       value: String(data.session?.idle_minutes ?? 120),
       type: "number",
@@ -524,56 +495,39 @@ function view(reload: () => void, data: AdminSettings): Node[] {
     moderationFailOpen: data.moderation?.fail_open ?? true,
   };
   // 登录方式那张卡自己拉配置：整页草稿里塞不下密钥这类东西
-  const loginMethodsHost = h("div");
-  void loginMethodsCard().then((node) => loginMethodsHost.replaceChildren(node));
-
-  return [
-    pageHead(
-      "系统设置",
-      "站点、缩略图策略、会话、内容审核、防盗链、邮件、登录方式与外观。" +
-        "上传策略、接口/上传/下载频率在「存储策略」；路径类配置由环境变量注入。",
-    ),
-    // 保存与超限日志常驻顶部：这一页有十几张卡片，改完站点名再滑到底部
-    // 才能保存是纯粹的浪费。粘性条在滚动时跟着顶栏走，改哪张卡都能就地保存。
-    settingsActionBar(draft, data, reload),
-    // 卡片流：按高度自己排，短卡片不再被撑成长卡片那样高（见 components.css）
-    h(
-      "div.cardflow",
-      null,
-      siteCard(draft, data),
-      plazaAlbumsCard(draft, data),
-      musicCard(draft),
-      sessionCard(draft),
-      thumbCard(draft),
-      defaultAvatarCard(reload, draft, data),
-      securityCard(draft),
-      moderationCard(draft),
-      mailCard(draft),
-      // 登录方式自己拉一次配置、自己提交（与 SMTP 那张卡不同：它不需要
-      // 跟着整页草稿走，改了立刻生效更顺手）
-      loginMethodsHost,
-      appearanceCard(reload, draft, data),
-    ),
-    note(
-      "w",
-      "上传配额、注册默认配额、容量阈值在「配额与容量」；上传策略、接口/上传/下载频率在「存储策略」。",
-    ),
-  ];
+  const section=ctx.path==="/admin/mail"?"mail":ctx.query.get("section");
+  const cards=h("div.cardflow");
+  let title="站点信息";
+  if(section==="login"){
+    title="登录与会话";
+    const methods=h("div");
+    void loginMethodsCard().then(node=>methods.replaceChildren(node));
+    cards.append(sessionCard(draft),methods);
+  }else if(section==="images"){
+    title="图片与审核";
+    cards.append(thumbCard(draft),securityCard(draft),moderationCard(draft));
+  }else if(section==="appearance"){
+    title="外观与音乐";
+    cards.append(h("a.profile-shortcut",{href:"#/admin/avatars",text:"默认头像合集 · 选择公开相册、清理未引用素材 →"}),pageArtCard(),appearanceCard(reload,draft,data),musicCard(draft));
+  }else if(section==="mail"){
+    title="邮件与通知";
+    cards.append(mailCard(draft));
+  }else{
+    cards.append(siteCard(draft,data),preferenceCard(),plazaAlbumsCard(draft,data));
+  }
+  return [pageHead(title),settingsActionBar(draft,data,reload,section),cards];
 }
 
-/**
- * 顶部操作栏，放保存设置和查看超限日志。
- *
- * 用 sticky 贴在顶栏下面，这一页有十几张卡片，滚到哪都能直接保存。
- */
+/** 各分区只提交当前页面展示的配置。 */
 function settingsActionBar(
   draft: SettingsDraft,
   data: AdminSettings,
   reload: () => void,
+  section:string|null,
 ): HTMLElement {
   const saveBtn = h("button.btn.pri", { type: "button", text: "保存设置" });
   saveBtn.addEventListener("click", (event) =>
-    void save(reload, draft, data, event.target as HTMLButtonElement),
+    void save(reload, draft, data, event.currentTarget as HTMLButtonElement,section),
   );
   return h(
     "div.settings-bar",
@@ -581,13 +535,13 @@ function settingsActionBar(
     h(
       "div.settings-bar-main",
       null,
-      h("b", { text: "系统设置" }),
+      h("b", { text: "当前分区" }),
       h("span.settings-bar-sub", {
-        text: "改完哪张卡都能直接保存。格式白名单和登录方式有自己的保存按钮。",
+        text: "保存当前分区后再切换页面。带独立保存按钮的设置需单独提交。",
       }),
     ),
     h("span.spacer"),
-    h("div.settings-bar-actions", null, rateLogsButton("", true), saveBtn),
+    h("div.settings-bar-actions", null, saveBtn),
   );
 }
 
@@ -637,7 +591,7 @@ function plazaAlbumsCard(draft: SettingsDraft, data: AdminSettings): HTMLElement
             h("b", { text: album.name }),
             h("span", {
               style: { color: "var(--muted)", fontSize: "11.5px" },
-              text: `${album.owner_email} · u_${album.owner_uid}`,
+              text: displayUser({email:album.owner_email,nickname:album.owner_nickname}),
             }),
           ),
           h("span.tag", { text: `${album.image_count} 张` }),
@@ -781,7 +735,7 @@ function plazaCollectionsEditor(
               h("b", { text: album.name, title: album.name }),
               h("small", {
                 text: `${album.owner_email} · ${album.image_count} 张`,
-                title: `${album.owner_email} · u_${album.owner_uid}`,
+                title: displayUser({email:album.owner_email,nickname:album.owner_nickname}),
               }),
             ),
           ),
@@ -1049,6 +1003,7 @@ function siteCard(draft: SettingsDraft, data: AdminSettings): HTMLElement {
     cardHead("站点"),
     field("基础 URL", draft.baseUrl, "直链与邮件里的链接都以它为前缀，末尾不要带斜杠"),
     field("站点名称", draft.siteName),
+    field("站点模式",draft.siteMode,"仅调整首页与上传面板。公开浏览、注册和图片权限由各自开关控制。"),
     switchRow("广场开放浏览", "未登录用户可以看到公开图片", draft.plazaPublic, (next) => {
       draft.plazaPublic = next;
     }),
@@ -1060,7 +1015,7 @@ function siteCard(draft: SettingsDraft, data: AdminSettings): HTMLElement {
     field(
       "广场自动刷新间隔",
       unitInput(draft.plazaAutoRefresh, "秒"),
-      "自动漫游每隔多少秒换一批公开图片。填 0 关闭；最短 5 秒，最长 3600 秒。预览浮层打开或标签页隐藏时暂停。",
+      "随机排序下每隔 5 到 3600 秒换图，填 0 关闭。滚动时照常换图，打开大图或离开标签页时暂缓，返回后补上到期的一轮。",
     ),
     switchRow(
       "首页公告",
@@ -1127,9 +1082,7 @@ function siteCard(draft: SettingsDraft, data: AdminSettings): HTMLElement {
       draft.maintenanceMessage,
       "开启维护模式后，通过公告向全体用户展示；留空用默认文案。公告会附加「只读，不可修改」说明。",
     ),
-    switchRow("拒绝游客上传", "上传必须登录", draft.requireLogin, (next) => {
-      draft.requireLogin = next;
-    }),
+    h("div.tip", { text: "上传需要登录或使用具有上传权限的 API 令牌。公开图床仅供读取。" }),
     switchRow(
       "允许用户注册",
       data.site.register_auto_closed
@@ -1170,133 +1123,12 @@ function siteCard(draft: SettingsDraft, data: AdminSettings): HTMLElement {
           )
         : null,
     field(
-      "允许注册的邮箱域名",
+      "注册邮箱白名单",
       draft.emailDomains,
-      "逗号分隔，例如 example.com, corp.example.com；子域自动算命中。留空表示不限域名",
+      "仅允许列出的域名，子域须单独添加。用逗号或空格分隔，最多 100 个。留空关闭自助注册和自助换绑邮箱，已有账号仍可登录或找回密码。",
     ),
     h("div.tip", { text: "注册相关的默认配额和容量阈值在「配额与容量」里配。" }),
   );
-}
-
-/** 上传策略 + 格式白名单 chips（改动即时提交）。 */
-export function uploadCard(
-  draft: SettingsDraft,
-  data: AdminSettings,
-  rate: RateLimitAdmin,
-  rateDraft: RateLimitDraft,
-): HTMLElement {
-  const chips = h("div.flexline");
-  const result = h("div", { style: { marginTop: "8px" } });
-  const formatOptions =
-    data.upload.format_options && data.upload.format_options.length > 0
-      ? data.upload.format_options
-      : FALLBACK_FORMATS;
-
-  // 预览那句要留引用：它是 chips 的兄弟节点，用 querySelector 从 chips 往上找
-  // 是找不到的（一开始就是这么写的，结果是勾选后预览一直停在初始清单）
-  const preview = h("div.tip", { text: formatHintPreview(draft) });
-
-  const paint = (): void => {
-    const nodes = formatOptions.map((format) => {
-      const on = draft.formats.includes(format.ext);
-      const chip = h("button.chip", {
-        type: "button",
-        class: on ? "on" : "",
-        text: format.label,
-        "aria-pressed": String(on),
-      });
-      chip.addEventListener("click", () => void toggleFormat(format.ext, format.label));
-      return chip;
-    });
-    mount(chips, ...nodes);
-    preview.textContent = formatHintPreview(draft);
-  };
-
-  // 勾选即提交，连点会打出并发请求：前一个没回来之前先不受理新的点击
-  let pending = false;
-
-  const toggleFormat = async (format: string, label?: string): Promise<void> => {
-    if (pending) return;
-    pending = true;
-    const previous = draft.formats;
-    const next = previous.includes(format)
-      ? previous.filter((item) => item !== format)
-      : [...previous, format];
-    if (next.length === 0) {
-      toastError("至少要留一种格式，否则谁都没法上传");
-      return;
-    }
-    // 白名单改完即生效：单独一个接口，不跟「保存设置」混在一起
-    draft.formats = next;
-    paint();
-    try {
-      await request("/admin/settings/formats", { method: "POST", json: { formats: next } });
-      toastOk(`${label ?? format.toUpperCase()} 格式白名单已更新`);
-      mount(result);
-      // 上传页的「支持 …」读的是生效策略，改完立刻让它跟着变（不用刷新页面）
-      await refreshIdentity();
-    } catch (err) {
-      // 失败就把界面上的选中态回滚，别让界面和服务端显示得不一样
-      draft.formats = previous;
-      paint();
-      const message = err instanceof ApiError ? err.message : String(err);
-      mount(result, qtip("err", "格式白名单没改成功", message));
-    } finally {
-      pending = false;
-    }
-  };
-
-  paint();
-
-  return cardNode(
-    cardHead("上传策略"),
-    h(
-      "div.row",
-      null,
-      field("单文件大小上限", draft.maxFileBytes, "可以写 20 MB、2 GB"),
-      field(
-        "单批次最大张数",
-        draft.maxBatchSize,
-        "一次选择最多收多少张；上传页按它截断，服务端也在预检那一步卡条数。0 = 不限",
-      ),
-    ),
-    h(
-      "div.row",
-      null,
-      field("像素上限", unitInput(draft.maxPixels, "万"), "超出的图片直接拒绝，防止解压炸弹"),
-      field("单用户并发上传数", rateDraft.maxConcurrent, "上传页同时传几张；与用户额度里的同一项"),
-    ),
-    h(
-      "div.row",
-      null,
-      field("最大宽度", draft.maxWidth, "像素；0 表示不限"),
-      field("最大高度", draft.maxHeight, "像素；0 表示不限"),
-    ),
-    field(
-      "队列深度阈值",
-      draft.queueDepth,
-      "队列与在途任务的上限；超过回 429，客户端队列也按它限长。0 = 不限",
-    ),
-    h("div.tip", {
-      text: `当前队列深度 ${formatNumber(rate.queue_depth.current)}，阈值 ${formatNumber(
-        rate.queue_depth.threshold,
-      )}。`,
-    }),
-    h("div.fld", null, h("label.f", { text: "支持的图片格式" }), chips),
-    preview,
-    result,
-    h("div.tip", {
-      text:
-        "勾选即生效，不用保存也不用重启。JPG 即 JPEG。上传页那句「支持 …」按这份清单生成，改完立刻跟着变。",
-    }),
-  );
-}
-
-/** 「上传页会显示」的那句话，与面板里的 supportedHint 同一套写法。 */
-function formatHintPreview(draft: SettingsDraft): string {
-  const list = draft.formats.map((ext) => (ext === "jpg" ? "JPG" : ext.toUpperCase()));
-  if (list.length === 0) return "上传页会显示：单张最大 " + draft.maxFileBytes.value;
-  return `上传页会显示：支持 ${list.join(" · ")}；单张最大 ${draft.maxFileBytes.value}`;
 }
 
 /**
@@ -1614,141 +1446,276 @@ function mailCard(draft: SettingsDraft): HTMLElement {
   );
 }
 
-/**
- * 默认头像：没设过头像的账号（含新注册的）都用它。
- *
- * 两种来源：
- *   - 上传一组图（合集），前端每次会话随机取一张——同一批人看到的头像不完全一样，
- *     比所有人顶着同一张图自然；
- *   - 直接选一个公开相册当头像池，图片跟着相册走，不用再单独传。
- * 两边都空就是内置的萤火翼标头像——空着也是「有效设置」，不是没配置。
- */
-function defaultAvatarCard(_reload: () => void, draft: SettingsDraft, data: AdminSettings): HTMLElement {
-  const pool = h("div.avatar-pool");
-  const fileInput = h("input", {
-    type: "file",
-    accept: "image/*",
-    multiple: true,
-    style: { display: "none" },
-    "aria-hidden": "true",
-  });
-  const uploadBtn = h("button.btn.sm.pri", { type: "button", text: "上传头像（可多选）" });
-  uploadBtn.addEventListener("click", () => fileInput.click());
-  fileInput.addEventListener("change", () => {
-    const files = Array.from(fileInput.files ?? []);
-    fileInput.value = "";
-    if (files.length === 0) return;
-    void uploadBackgrounds(files, uploadBtn, (urls) => {
-      draft.defaultAvatars.push(...urls);
-      sync();
-    });
-  });
-
-  const sync = (): void => {
-    pool.replaceChildren(
-      ...draft.defaultAvatars.map((url, index) =>
-        h(
-          "div.avatar-pool-item",
-          null,
-          h("img", { src: absUrl(url), alt: `默认头像 ${index + 1}` }),
-          h("button.avatar-pool-x", {
-            type: "button",
-            text: "×",
-            "aria-label": `移除第 ${index + 1} 张`,
-            on: {
-              click: () => {
-                draft.defaultAvatars.splice(index, 1);
-                sync();
-              },
-            },
-          }),
-        ),
-      ),
-      uploadBtn,
-    );
-    if (draft.defaultAvatars.length === 0) {
-      pool.prepend(
-        h("div.avatar-pool-empty", null, h("img", { src: BUILTIN_AVATAR, alt: "内置默认头像" })),
-      );
+/** Avatar settings only submit avatar keys, never unrelated appearance/music drafts. */
+function pageArtCard(){
+  const grid=h("div.art-slots");
+  for(const [slot,title] of [["auth","登录、注册与找回密码"],["overview","站点概览"],["team","团队图库"],["plaza","公开广场"],["other","其他页面横幅"]]){
+    let current=currentArt(slot);
+    const preview=h("img",{src:current||"/firefly.webp",alt:title});
+    const file=h("input",{type:"file",accept:"image/jpeg,image/png,image/webp,image/gif",hidden:true});
+    const upload=h("button.btn.sm",{type:"button",text:"上传替换"});
+    const clear=h("button.btn.sm",{type:"button",text:"恢复默认",disabled:!current});
+    const status=h("small.tip",{role:"status"});
+    const sync=()=>{upload.disabled=false;clear.disabled=!current;status.textContent=current?"自定义":"默认"};
+    sync();
+    async function update(image?:File){
+      upload.disabled=clear.disabled=true;status.textContent="正在保存…";
+      try{
+        let url:string|null=null;
+        if(image){
+          if(image.size>20*1024*1024)throw Error("图片不能超过 20 MiB");
+          const form=new FormData();form.append("file",image);
+          const r=await request<{urls:string[]}>("/admin/settings/backgrounds",{method:"POST",form});
+          if(!r.urls.length)throw Error("上传失败，请重新选择图片");
+          url=r.urls[0];
+        }
+        await request("/admin/settings/art",{json:{slot,url}});
+        current=url||"";preview.src=current||"/firefly.webp";
+        await reloadSiteIdentity();
+        toastOk(title+"已更新");
+      }catch(e){toastError(e)}finally{sync();file.value=""}
     }
-  };
-  sync();
-
-  const albumOptions = [
-    { value: "0", label: "不用相册，只用上面上传的图" },
-    ...(data.plaza_albums ?? []).map((album) => ({
-      value: String(album.id),
-      label: `${album.name} · ${album.owner_email}（${album.image_count} 张）`,
-    })),
-  ];
-  draft.defaultAvatarAlbum = select(
-    albumOptions,
-    String(data.appearance.default_avatar_album ?? 0),
-  );
-
-  return cardNode(
-    cardHead("默认头像"),
-    h("div.tip", {
-      text:
-        "没设过头像的账号用这里的图，新注册的也算。传多张就随机挑一张，打开页面时换。" +
-        "也可以直接选一个公开相册当头像池。都不配就用内置的萤火翼标。",
-    }),
-    pool,
-    fileInput,
-    h(
-      "div.row",
-      { style: { marginTop: "10px" } },
-      field(
-        "用公开相册当头像池",
-        draft.defaultAvatarAlbum,
-        "相册里的公开图会轮流当默认头像。相册转成私有就退回上面上传的那组",
-      ),
-    ),
-    h("div.tip", {
-      text: "上传的图先在本机缩到 512px 再存进数据库，圆角与裁切由前端完成。改完点右上角「保存设置」生效。",
-    }),
-  );
+    upload.onclick=()=>file.click();
+    file.onchange=()=>{if(file.files?.length)void update(file.files[0])};
+    clear.onclick=()=>void update();
+    grid.append(h("div.art-slot",null,preview,h("b",{text:title}),file,h("div.flexline",null,upload,clear,status)));
+  }
+  return card("页面配图",h("p.tip",{text:"每个位置独立保存。上传后立即公开显示，支持 JPG、PNG、WebP、GIF，单张最多 20 MiB。全屏壁纸在下方「外观」中设置。"}),grid);
 }
 
-/** 从接口数据拼一端的随机图草稿。 */
-function randomDraft(data: AdminSettings, which: "desktop" | "mobile"): RandomSourceDraft {
-  const mobile = which === "mobile";
+function unusedAssets(hasDraft:()=>boolean){
+  type Upload={id:string;bytes:number;updated_at:string};
+  const path="/admin/settings/unused-assets";
+  const inspect=h("button.btn.sm",{text:"扫描未引用素材",type:"button"});
+  const clean=h("button.btn.sm.dgr",{text:"清理所选",type:"button",hidden:true});
+  const list=h("div.asset-review");
+  const status=h("div.tip",{role:"status"});
+  const total=(items:Upload[])=>items.length+" 张 · "+formatBytes(items.reduce((acc,x)=>acc+x.bytes,0));
+  let candidates:Upload[]=[],more=false,busy=false;
+  const chosen=()=>candidates.filter((_,i)=>list.querySelectorAll<HTMLInputElement>("input")[i]?.checked);
+  function sync(){
+    const selected=chosen();
+    clean.hidden=!candidates.length;
+    clean.disabled=busy||!selected.length;
+    inspect.disabled=busy;
+    if(candidates.length)status.textContent="可清理 "+total(candidates)+"，已选 "+total(selected)+(more?"。本次仅列出前 50 张，清理后可再次扫描。":"");
+  }
+  function draft(){
+    if(!hasDraft())return false;
+    toastError("请先保存或撤销头像合集的更改");
+    return true;
+  }
+  inspect.onclick=async()=>{
+    if(busy||draft())return;
+    candidates=[];list.replaceChildren();busy=true;sync();
+    status.textContent="正在检查头像、壁纸及站点配置…";
+    try{
+      const result=await request<{items:Upload[];more:boolean}>(path);
+      candidates=result.items;more=result.more;
+      status.textContent="没有符合清理条件的素材。";
+      for(const item of candidates){
+        const pick=h("input",{type:"checkbox","aria-label":"选择素材 "+item.id});
+        pick.onchange=sync;
+        const img=h("img",{src:absUrl("/api/v1/site/background/"+item.id),loading:"lazy",alt:"素材预览"});
+        img.onerror=()=>{img.onerror=null;img.replaceWith(h("small",{text:"预览失败"}))};
+        list.append(h("label",{title:item.id},img,pick,h("span",null,formatBytes(item.bytes),h("small",{text:new Date(item.updated_at).toLocaleDateString("zh-CN")}))));
+      }
+    }catch(e){status.textContent="扫描失败，请重试。";toastError(e)}
+    finally{busy=false;sync()}
+  };
+  clean.onclick=async()=>{
+    const selected=chosen();
+    if(busy||!selected.length||draft())return;
+    const approved=await confirmDialog({title:"永久清理 "+total(selected),danger:true,confirmText:"确认清理",
+      message:"只清理选中的站点素材。系统会跳过已更新或重新使用的文件。清理后无法恢复，站外引用这些地址的图片也将失效。"});
+    if(!approved||draft())return;
+    busy=true;sync();list.inert=true;
+    try{
+      const r=await request<{removed:number;skipped:number}>(path,{json:selected});
+      list.replaceChildren();candidates=[];
+      status.textContent="已清理 "+r.removed+" 张"+(r.skipped?"，跳过 "+r.skipped+" 张已变更的素材":"")+"。可重新扫描检查剩余素材。";
+    }catch(e){toastError(e)}
+    finally{busy=false;list.inert=false;sync()}
+  };
+  return card("清理未引用素材",h("p.tip",{text:"从头像合集或壁纸中移除、或上传后未保存的素材会保留至少 7 天。扫描只显示候选图片，不涉及用户图库。"}),
+    h("div.flexline",null,inspect,clean,status),list);
+}
+
+function avatarSettings(data:AdminSettings,reload:()=>void):Node[]{
+  const appearance=data.appearance;
+  const initial=appearance.default_avatars??[];
+  const originalAlbum=appearance.default_avatar_album||0;
+  type Entry={url:string;pending?:Blob};
+  const entries:Entry[]=initial.map(url=>({url}));
+  const source=select([{value:"0",label:"使用上传的头像合集"},...(data.plaza_albums??[]).map(a=>({
+    value:String(a.id),label:a.name+" · "+displayUser({nickname:a.owner_nickname,email:a.owner_email})
+  }))],String(originalAlbum));
+  const pool=h("div.avatar-pool");
+  const pick=h("input",{type:"file",accept:"image/png,image/jpeg,image/webp,image/gif",multiple:true,hidden:true});
+  const upload=h("button.btn.sm",{type:"button",text:"添加头像"});
+  const save=h("button.btn.pri",{type:"button",text:"保存合集"});
+  const reset=h("button.btn",{type:"button",text:"撤销更改"});
+  const counter=h("small.tip");
+  const notice=h("span.settings-bar-sub",{role:"status"});
+  const preview=h("div.avatar-effective",{"aria-live":"polite"});
+  let albumUrls:string[]=[];
+  let loading=false,working=false,failed=false;
+  let serial=0;
+  function thumb(url:string,alt:string){
+    const img=h("img",{src:absUrl(url),alt,loading:"lazy",referrerPolicy:"no-referrer"});
+    img.onerror=()=>{img.onerror=null;img.title="加载失败，请检查图片";img.src=BUILTIN_AVATAR;img.classList.add("bad-avatar")};
+    return img;
+  }
+  function sync(){
+    const changed=Number(source.value)!==originalAlbum||entries.length!==initial.length||entries.some((v,i)=>v.url!==initial[i]);
+    const invalid=source.value!=="0"&&!albumUrls.length;
+    save.disabled=working||loading||invalid||!changed;
+    reset.disabled=working;reset.hidden=!changed;
+    source.disabled=working;upload.disabled=working||entries.length>=60;
+    counter.textContent=entries.length+" / 60 张";
+    notice.textContent=working?"正在处理图片…":changed?"有未保存的更改":"已同步站点设置";
+    pool.replaceChildren(...entries.map(({url},i)=>{
+      const remove=h("button.avatar-pool-x",{type:"button",text:"×","aria-label":"移除第 "+(i+1)+" 张头像",disabled:working});
+      remove.onclick=()=>{entries.splice(i,1);sync()};
+      return h("div.avatar-pool-item",null,thumb(url,"头像 "+(i+1)),remove);
+    }));
+    if(!entries.length)pool.append(h("div.tip",{text:"尚未添加头像。未使用相册时，默认显示站点图标。"}));
+    const urls=albumUrls.length?albumUrls:entries.map(v=>v.url);
+    const label=albumUrls.length?"公开相册":entries.length?"上传的合集":"站点图标";
+    const status=loading?"正在读取公开图片…":failed?"相册读取失败，请重试。":
+      invalid?"相册中没有可用的公开图片，请更换相册或选择上传的合集。":
+      label+" · "+(urls.length||1)+" 张";
+    preview.replaceChildren(h("b",{text:status}),h("div.avatar-samples",null,
+      ...(urls.length?urls:[BUILTIN_AVATAR]).slice(0,8).map((url,i)=>thumb(url,"预览 "+(i+1)))),
+      failed?h("button.btn.sm",{text:"重试",on:{click:loadAlbum}}):h("div.tip",{text:loading?"":invalid?"回退预览 · "+label:changed?"保存后生效":"当前生效"}));
+  }
+  async function loadAlbum(){
+    const id=++serial;
+    failed=false;albumUrls=[];loading=source.value!=="0";sync();
+    if(!loading)return;
+    try{
+      const urls=await request<string[]>("/admin/settings/avatars/"+source.value);
+      if(serial===id)albumUrls=urls;
+    }catch(e){if(serial===id){failed=true;toastError(e)}}
+    finally{if(serial===id){loading=false;sync()}}
+  }
+  source.onchange=loadAlbum;
+  reset.onclick=reload;
+  upload.onclick=()=>pick.click();
+  pick.onchange=async()=>{
+    const files=Array.from(pick.files??[]);
+    pick.value="";
+    if(!files.length)return;
+    if(files.length+entries.length>60)return toastError("合集还可添加 "+(60-entries.length)+" 张图片");
+    working=true;sync();
+    let skipped=0;
+    for(const file of files){
+      if(file.size>20*1024*1024||!/^image\/(png|jpeg|webp|gif)$/.test(file.type)){skipped++;continue}
+      try{
+        const blob=await downscaleImage(file,512,true);
+        const url=await new Promise<string>((resolve,reject)=>{
+          const reader=new FileReader();
+          reader.onload=()=>resolve(String(reader.result));
+          reader.onerror=()=>reject(reader.error);
+          reader.readAsDataURL(blob);
+        });
+        if(entries.some(v=>v.url===url))skipped++;
+        else entries.push({url,pending:blob});
+      }catch{skipped++}
+    }
+    working=false;sync();
+    if(skipped)toastError("已跳过 "+skipped+" 张重复、超限或无法读取的图片");
+  };
+  save.onclick=async()=>{
+    working=true;save.textContent="保存中…";sync();
+    try{
+      const pending=entries.filter(v=>v.pending);
+      for(let i=0;i<pending.length;i+=12){
+        const batch=pending.slice(i,i+12);
+        const form=new FormData();
+        for(const v of batch)form.append("file",v.pending!,"avatar.webp");
+        const {urls}=await request<{urls:string[]}>("/admin/settings/backgrounds",{method:"POST",form});
+        if(urls.length!==batch.length)throw new Error("上传数量不一致，请重试");
+        batch.forEach((v,j)=>{v.url=urls[j];delete v.pending});
+      }
+      const urls=entries.map(v=>v.url);
+      const clearLegacy=appearance.default_avatar&&initial.includes(appearance.default_avatar)&&!urls.includes(appearance.default_avatar);
+      await request("/admin/settings",{method:"PUT",json:{appearance:{
+        default_avatars:urls,default_avatar_album:Number(source.value),...(clearLegacy?{default_avatar:null}:{})
+      }}});
+      toastOk("默认头像合集已保存");
+      void reloadSiteIdentity().catch(()=>toastError("已保存，请刷新页面查看新头像"));
+      reload();
+    }catch(e){toastError(e)}
+    finally{working=false;save.textContent="保存合集";sync()}
+  };
+  void loadAlbum();
+  return [pageHead("默认头像合集","为没有个人头像或可用邮箱头像的账号设置默认图片。"),
+    h("div.settings-bar.avatar-bar",null,notice,h("span.spacer"),h("div.settings-bar-actions",null,reset,save)),
+    h("div.avatar-layout",null,
+      cardNode(cardHead("上传的头像",counter),h("div.tip",{text:"支持 JPG、PNG、WebP 和 GIF，单张上限 20 MiB。保存时转成最长边 512 像素的静态图片。"}),
+        pool,pick,h("div.flexline",null,upload,h("small.tip",{text:"支持多选，保存后图片可公开访问。"}))),
+      card("头像来源",field("优先使用",source,"可选公开相册最近 40 张公开图片。相册不可用时，自动回退到上传的合集。"),
+        preview,h("p.tip",{text:"个人头像优先，其次是数字 QQ 邮箱对应的 QQ 头像。更改合集不会覆盖个人头像。"}))),
+    unusedAssets(()=>working||!reset.hidden)];
+}
+
+/** 从接口数据拼一组的随机图草稿。四组各存各的，取不到就是没设置。 */
+function randomDraft(data: AdminSettings, mobile: boolean, dark: boolean): RandomSourceDraft {
+  const a = data.appearance;
+  const group = mobile
+    ? dark
+      ? {
+          source: a.background_random_source_mobile_dark,
+          collection: a.background_random_collection_mobile_dark,
+          albums: a.background_random_albums_mobile_dark,
+          api: a.background_random_api_mobile_dark,
+        }
+      : {
+          source: a.background_random_source_mobile,
+          collection: a.background_random_collection_mobile,
+          albums: a.background_random_albums_mobile,
+          api: a.background_random_api_mobile,
+        }
+    : dark
+      ? {
+          source: a.background_random_source_dark,
+          collection: a.background_random_collection_dark,
+          albums: a.background_random_albums_dark,
+          api: a.background_random_api_dark,
+        }
+      : {
+          source: a.background_random_source,
+          collection: a.background_random_collection,
+          albums: a.background_random_albums,
+          api: a.background_random_api,
+        };
+
   const options = [
+    { value: "", label: "不设置（纯色背景）", hint: "这一组不出随机图" },
     { value: "plaza", label: "本站广场随机图", hint: "取公开图片，无需额外配置" },
     { value: "collection", label: "公开相册合集", hint: "只在选定的公开相册里取" },
     { value: "custom", label: "自定义 API 地址", hint: "服务端代取，地址不外泄" },
   ];
-  const albums = mobile
-    ? (data.appearance.background_random_albums_mobile ?? [])
-    : (data.appearance.background_random_albums ?? []);
+  const albums = group.albums ?? [];
   return {
-    source: animSelect(
-      options,
-      (mobile
-        ? data.appearance.background_random_source_mobile
-        : data.appearance.background_random_source) ?? "plaza",
-    ),
+    source: animSelect(options, group.source ?? ""),
     collection: select(
       Object.keys(data.site.plaza_collections ?? {}).map((name) => ({ value: name, label: name })),
-      (mobile
-        ? data.appearance.background_random_collection_mobile
-        : data.appearance.background_random_collection) ?? "",
+      group.collection ?? "",
     ),
     // 手选相册优先，存过就默认停在「手动选相册」
     albumMode: albums.length > 0 ? "albums" : "collection",
     albums: new Set(albums),
     api: textInput({
-      value:
-        (mobile
-          ? data.appearance.background_random_api_mobile
-          : data.appearance.background_random_api) ?? "",
+      value: group.api ?? "",
       mono: true,
       placeholder: "https://api.example.com/random.php?format=json",
     }),
   };
 }
 
-/** 一端（桌面 / 移动）的随机图配置草稿。 */
+/** 一组随机图配置的草稿。 */
 interface RandomSourceDraft {
   source: AnimSelect;
   collection: HTMLSelectElement;
@@ -1759,10 +1726,10 @@ interface RandomSourceDraft {
 }
 
 /**
- * 一端的随机图配置。
+ * 一组的随机图配置。
  *
- * 移动端多一个「跟桌面端一样」：选它就不写自己的来源，服务端按桌面端那份走，
- * 以前只配过一套的站点升级后不会突然没图。
+ * 来源默认是空的，等于「这一组不出随机图」，前台停在纯色背景上。
+ * 亮/暗、桌面/移动四组互不沿袭，各配各的。
  */
 function randomSourceEditor(draft: RandomSourceDraft, data: AdminSettings): { node: HTMLElement } {
   const collectionNames = Object.keys(data.site.plaza_collections ?? {});
@@ -1833,17 +1800,22 @@ function randomSourceEditor(draft: RandomSourceDraft, data: AdminSettings): { no
     syncPick();
   });
 
+  const idleHint = h("div.tip", {
+    text: "这一组没设随机图来源，前台在随机模式下会停在纯色背景上。",
+  });
   const collectionPanel = h("div.bg-collection-panel", null, pickMode, collectionField, albumField);
   const node = h(
     "div.bg-random-device",
     null,
     field("随机图来源", draft.source.root, "随机模式下每次换图从哪儿取"),
+    idleHint,
     collectionPanel,
     apiField,
   );
 
   const sync = (): void => {
     const source = draft.source.value;
+    idleHint.hidden = source !== "";
     collectionPanel.hidden = source !== "collection";
     apiField.hidden = source !== "custom";
     if (source === "collection") syncPick();
@@ -1863,8 +1835,72 @@ function randomSourceEditor(draft: RandomSourceDraft, data: AdminSettings): { no
  */
 function appearanceCard(_reload: () => void, draft: SettingsDraft, _data: AdminSettings): HTMLElement {
   const albums = _data.plaza_albums ?? [];
-  const desktop = backgroundGroup(draft, "desktop", albums);
-  const mobile = backgroundGroup(draft, "mobile", albums);
+
+  // 亮色 / 暗色各一套壁纸。这里只切「正在编辑哪一套」，不动站点当前主题
+  const themeChips = h(
+    "div.bg-pick-mode",
+    null,
+    h("button.chip", { type: "button", text: "亮色主题" }),
+    h("button.chip", { type: "button", text: "暗色主题" }),
+  );
+  const themeButtons = [...themeChips.querySelectorAll<HTMLButtonElement>("button.chip")];
+  let editing: "light" | "dark" = "light";
+
+  const lightDesktop = backgroundGroup(draft.backgrounds, {
+    title: "桌面端背景",
+    note: "上传后按列表顺序使用；单图模式只用第一张。",
+    which: "desktop",
+    dark: false,
+  }, albums);
+  const lightMobile = backgroundGroup(draft.backgroundsMobile, {
+    title: "移动端背景",
+    note: "手机和平板（1023px 以下）用这一组；没配就是没有壁纸。",
+    which: "mobile",
+    dark: false,
+  }, albums);
+  const darkDesktop = backgroundGroup(draft.backgroundsDark, {
+    title: "桌面端背景（暗色）",
+    note: "只在暗色主题下用；不配的话，暗色主题就没有壁纸。",
+    which: "desktop",
+    dark: true,
+  }, albums);
+  const darkMobile = backgroundGroup(draft.backgroundsMobileDark, {
+    title: "移动端背景（暗色）",
+    note: "暗色主题下的手机壁纸；不配的话，暗色手机上没有壁纸。",
+    which: "mobile",
+    dark: true,
+  }, albums);
+
+  const groups = h(
+    "div.bg-groups",
+    null,
+    lightDesktop.node,
+    lightMobile.node,
+    darkDesktop.node,
+    darkMobile.node,
+  );
+  const syncTheme = (): void => {
+    const dark = editing === "dark";
+    themeButtons[0]?.classList.toggle("on", !dark);
+    themeButtons[1]?.classList.toggle("on", dark);
+    lightDesktop.node.hidden = dark;
+    lightMobile.node.hidden = dark;
+    darkDesktop.node.hidden = !dark;
+    darkMobile.node.hidden = !dark;
+  };
+  // 顶部的亮/暗按钮同时管背景组和随机图来源，随机面板不再单独摆一排
+  let syncRandom: () => void = () => {};
+  themeButtons[0]?.addEventListener("click", () => {
+    editing = "light";
+    syncTheme();
+    syncRandom();
+  });
+  themeButtons[1]?.addEventListener("click", () => {
+    editing = "dark";
+    syncTheme();
+    syncRandom();
+  });
+  syncTheme();
 
   const intervalField = field(
     "切换间隔（秒）",
@@ -1872,9 +1908,13 @@ function appearanceCard(_reload: () => void, draft: SettingsDraft, _data: AdminS
     "轮播/随机图每次换图间隔，3–3600 秒",
   );
 
-  // 两端各有一套随机图配置，面板里用 chip 切换
-  const desktopRandom = randomSourceEditor(draft.randomDesktop, _data);
-  const mobileRandom = randomSourceEditor(draft.randomMobile, _data);
+  // 随机图也是四组：亮/暗 × 桌面/移动，各自选来源
+  const randomEditors = {
+    light: randomSourceEditor(draft.randomLight, _data),
+    lightMobile: randomSourceEditor(draft.randomLightMobile, _data),
+    dark: randomSourceEditor(draft.randomDark, _data),
+    darkMobile: randomSourceEditor(draft.randomDarkMobile, _data),
+  };
 
   const deviceChips = h(
     "div.bg-pick-mode",
@@ -1886,11 +1926,16 @@ function appearanceCard(_reload: () => void, draft: SettingsDraft, _data: AdminS
   let randomDevice: "desktop" | "mobile" = "desktop";
   const syncDevice = (): void => {
     const mobile = randomDevice === "mobile";
+    // 亮/暗用顶部那一排 chip 的状态，这里不再有自己的开关
+    const dark = editing === "dark";
     deviceButtons[0]?.classList.toggle("on", !mobile);
     deviceButtons[1]?.classList.toggle("on", mobile);
-    desktopRandom.node.hidden = mobile;
-    mobileRandom.node.hidden = !mobile;
+    randomEditors.light.node.hidden = mobile || dark;
+    randomEditors.lightMobile.node.hidden = !mobile || dark;
+    randomEditors.dark.node.hidden = mobile || !dark;
+    randomEditors.darkMobile.node.hidden = !mobile || !dark;
   };
+  syncRandom = syncDevice;
   deviceButtons[0]?.addEventListener("click", () => {
     randomDevice = "desktop";
     syncDevice();
@@ -1899,13 +1944,14 @@ function appearanceCard(_reload: () => void, draft: SettingsDraft, _data: AdminS
     randomDevice = "mobile";
     syncDevice();
   });
-
   const randomPanel = h(
     "div.bg-random-panel",
     null,
     deviceChips,
-    desktopRandom.node,
-    mobileRandom.node,
+    randomEditors.light.node,
+    randomEditors.lightMobile.node,
+    randomEditors.dark.node,
+    randomEditors.darkMobile.node,
   );
   syncDevice();
 
@@ -1917,10 +1963,27 @@ function appearanceCard(_reload: () => void, draft: SettingsDraft, _data: AdminS
   draft.backgroundMode.root.addEventListener("click", () => window.setTimeout(syncMode, 0));
   syncMode();
 
-  // 百分比直接写在标签里。单独放在行尾会被挤到下一列的标签上
+  // 三个滑块都直接写到 :root 上，拖动就能看到效果，不用先保存
+  const root = document.documentElement;
   const opacityLabel = h("label.f", { text: `透明度 ${draft.backgroundOpacity.value}%` });
   draft.backgroundOpacity.addEventListener("input", () => {
     opacityLabel.textContent = `透明度 ${draft.backgroundOpacity.value}%`;
+    root.style.setProperty(
+      "--site-bg-opacity",
+      String(Number(draft.backgroundOpacity.value) / 100),
+    );
+  });
+
+  const cardLabel = h("label.f", { text: `卡片不透明度 ${draft.cardOpacity.value}%` });
+  draft.cardOpacity.addEventListener("input", () => {
+    cardLabel.textContent = `卡片不透明度 ${draft.cardOpacity.value}%`;
+    root.style.setProperty("--card-alpha", `${draft.cardOpacity.value}%`);
+  });
+
+  const blurInput = draft.backgroundBlur;
+  blurInput.addEventListener("input", () => {
+    const value = Math.min(40, Math.max(0, Number(blurInput.value) || 0));
+    root.style.setProperty("--site-bg-blur", `${value}px`);
   });
 
   return cardNode(
@@ -1928,10 +1991,11 @@ function appearanceCard(_reload: () => void, draft: SettingsDraft, _data: AdminS
     h("div.tip", {
       text:
         "背景图铺满全屏，固定在内容下面。单图只用第一张，多图轮播按顺序换，" +
-        "随机图每次取一批，取不到就用已上传的。两端各用各的，哪端没配就没有壁纸。",
+        "随机图每次取一批，取不到就用已上传的。亮色/暗色、桌面/移动四组各配各的，" +
+        "哪组没配就用纯色背景。",
     }),
-    desktop.node,
-    mobile.node,
+    themeChips,
+    groups,
     // 自适应栅格：窄卡片里每个字段都还有能读的宽度，不会被压成一列小方块
     h(
       "div.fldgrid",
@@ -1945,24 +2009,35 @@ function appearanceCard(_reload: () => void, draft: SettingsDraft, _data: AdminS
         draft.backgroundOpacity,
         h("div.tip", { text: "0% 完全透明，100% 原图" }),
       ),
+      h(
+        "div.fld",
+        null,
+        cardLabel,
+        draft.cardOpacity,
+        h("div.tip", { text: "配了壁纸时生效；0% 全透明，字会看不清" }),
+      ),
       field("模糊度（px）", draft.backgroundBlur, "0–40；模糊会同时放大一点避免边缘"),
     ),
     randomPanel,
   );
 }
 
+/** 相册选图弹窗一页放几张。48 张在弹窗里排得下，也不至于一次拉太多。 */
+const ALBUM_PICK_PAGE_SIZE = 48;
+
 /**
  * 从相册里挑背景图。
  *
  * 背景图只能上传的话，已经在相册里的图就得再传一遍。这里按相册翻缩略图，
  * 点几张直接加进那一组；地址用同源的相对路径，换域名不会失效。
+ * 相册里可能有几百张，分页翻，选中状态跨页保留。
  */
 function openAlbumPicker(
   albums: NonNullable<AdminSettings["plaza_albums"]>,
   onPick: (urls: string[]) => void,
 ): void {
   if (albums.length === 0) {
-    toastError("站里还没有公开相册，先去「我的相册」建一个");
+    toastError("站里还没有公开相册，先去「相册」建一个");
     return;
   }
 
@@ -1974,10 +2049,15 @@ function openAlbumPicker(
     String(albums[0]?.id ?? ""),
   );
   const grid = h("div.bg-pick-grid");
+  const pager = h("div.bg-pick-pager");
   const selected = new Set<string>();
   const counter = h("span.bg-pick-count", { text: "已选 0 张" });
   const confirm = h("button.btn.pri", { type: "button", text: "加入背景" });
   confirm.disabled = true;
+
+  let page = 1;
+  let totalPages = 1;
+  let busy = false;
 
   // 站内图片用相对路径存，换域名之后壁纸不会跟着挂掉
   const localUrl = (raw: string): string => {
@@ -1995,19 +2075,47 @@ function openAlbumPicker(
     confirm.textContent = selected.size > 0 ? `加入背景（${selected.size}）` : "加入背景";
   };
 
-  async function loadImages(): Promise<void> {
+  const paintPager = (total: number): void => {
+    if (totalPages <= 1) {
+      mount(pager, h("span.bg-pick-count", { text: `共 ${total} 张` }));
+      return;
+    }
+    const prev = h("button.btn.sm.gho", { type: "button", text: "上一页" });
+    prev.disabled = page <= 1;
+    prev.addEventListener("click", () => void loadImages(page - 1));
+    const next = h("button.btn.sm.gho", { type: "button", text: "下一页" });
+    next.disabled = page >= totalPages;
+    next.addEventListener("click", () => void loadImages(page + 1));
+    mount(
+      pager,
+      prev,
+      h("span.bg-pick-count", { text: `第 ${page} / ${totalPages} 页 · 共 ${total} 张` }),
+      next,
+    );
+  };
+
+  async function loadImages(target: number): Promise<void> {
+    if (busy) return;
+    busy = true;
     mount(grid, h("div.bg-pick-loading", null, spinner(), "正在读取相册…"));
     try {
-      const page = await requestPage<ImageItem>("/images", {
-        query: { album_id: Number(albumSelect.value), page: 1, per_page: 60 },
+      const result = await requestPage<ImageItem>("/images", {
+        query: {
+          album_id: Number(albumSelect.value),
+          page: Math.max(1, target),
+          per_page: ALBUM_PICK_PAGE_SIZE,
+        },
       });
-      if (page.items.length === 0) {
+      page = Math.max(1, target);
+      totalPages = Math.max(1, result.meta.total_pages);
+      if (result.items.length === 0) {
         mount(grid, h("div.tip", { text: "这个相册里还没有图片。" }));
+        paintPager(result.meta.total);
         return;
       }
       mount(
         grid,
-        ...page.items.map((item) => {
+        ...result.items.map((item) => {
           const url = localUrl(item.url);
           const tile = h("button.bg-pick-item", {
             type: "button",
@@ -2030,19 +2138,15 @@ function openAlbumPicker(
           return tile;
         }),
       );
-      if (page.meta.total_pages > 1) {
-        grid.append(
-          h("div.tip", {
-            text: `只列了前 ${page.items.length} 张（共 ${page.meta.total} 张），挑完这批可以再选一次。`,
-          }),
-        );
-      }
+      paintPager(result.meta.total);
     } catch (err) {
       mount(grid, qtip("err", "加载失败", String(err)));
+    } finally {
+      busy = false;
     }
   }
 
-  albumSelect.addEventListener("change", () => void loadImages());
+  albumSelect.addEventListener("change", () => void loadImages(1));
   confirm.addEventListener("click", () => {
     if (selected.size === 0) return;
     onPick([...selected]);
@@ -2056,13 +2160,14 @@ function openAlbumPicker(
       field("相册", albumSelect, "只列公开相册；私有的图不该出现在站点背景上"),
       grid,
       h("div.flexline", null, counter),
+      pager,
     ],
     footer: [
       h("button.btn", { type: "button", text: "取消", on: { click: () => handle.close() } }),
       confirm,
     ],
   });
-  void loadImages();
+  void loadImages(1);
 }
 
 /**
@@ -2079,7 +2184,7 @@ function albumPicker(
   if (albums.length === 0) {
     wrap.append(
       h("div.tip", {
-        text: "站里还没有公开相册。先去「我的相册」建一个，把可见性设成公开，再回来勾。",
+        text: "站里还没有公开相册。先去「相册」建一个，把可见性设成公开，再回来勾。",
       }),
     );
     return wrap;
@@ -2120,20 +2225,15 @@ function albumPicker(
 /**
  * 一组背景图的编辑区，大预览加一条缩略图，末尾是上传入口。
  *
- * 地址输入框已经去掉了，壁纸只能上传（选文件或者拖进来）。传完直接进预览，
- * 删就在缩略图上点叉。
+ * 地址输入框已经去掉了，壁纸只能上传（选文件或者拖进来），或者从相册里挑
+ * 已经传过的。传完直接进预览，删就在缩略图上点叉。
  */
 function backgroundGroup(
-  draft: SettingsDraft,
-  which: "desktop" | "mobile",
+  urls: string[],
+  options: { title: string; note: string; which: "desktop" | "mobile"; dark: boolean },
   albums: NonNullable<AdminSettings["plaza_albums"]>,
 ): { node: HTMLElement } {
-  const urls = which === "desktop" ? draft.backgrounds : draft.backgroundsMobile;
-  const title = which === "desktop" ? "桌面端背景" : "移动端背景";
-  const note =
-    which === "desktop"
-      ? "上传后按列表顺序使用；单图模式只用第一张。"
-      : "手机和平板（1023px 以下）用这一组；没配就是没有壁纸。";
+  const { title, note, which, dark } = options;
 
   const preview = h("div.ph.bg-preview", { class: which === "mobile" ? "is-mobile" : "" });
   const strip = h("div.bg-strip");
@@ -2196,23 +2296,31 @@ function backgroundGroup(
     },
   });
 
+  const emptyText = (): { head: string; body: string } => {
+    if (dark) {
+      return {
+        head: "暗色主题没有背景",
+        body: which === "mobile"
+          ? "这一组不配，暗色主题的手机上就没有壁纸。"
+          : "这一组不配，暗色主题下就没有壁纸。",
+      };
+    }
+    return which === "mobile"
+      ? {
+          head: "移动端没有背景",
+          body: "这一组留空，手机上就不显示壁纸，也不会拿桌面端的图顶上。",
+        }
+      : { head: "还没有背景图", body: "点右侧「上传图片」，或把图片拖进这一块。" };
+  };
+
   const sync = (): void => {
     if (urls.length > 0) {
       mount(preview, h("img", { src: absUrl(urls[0]), alt: `${title}预览` }));
     } else {
+      const text = emptyText();
       mount(
         preview,
-        h(
-          "div.bg-empty",
-          null,
-          h("b", { text: which === "mobile" ? "移动端没有背景" : "还没有背景图" }),
-          h("span", {
-            text:
-              which === "mobile"
-                ? "这一组留空，手机上就不显示壁纸，也不会拿桌面端的图顶上。"
-                : "点右侧「上传图片」，或把图片拖进这一块。",
-          }),
-        ),
+        h("div.bg-empty", null, h("b", { text: text.head }), h("span", { text: text.body })),
       );
     }
 
@@ -2238,24 +2346,27 @@ function backgroundGroup(
       uploadBtn,
       albumBtn,
     );
+    if (count) count.textContent = urls.length > 0 ? `${urls.length} 张` : "未设置";
   };
-  sync();
 
   const node = h(
     "div.bg-group",
-    null,
+    { class: dark ? "is-dark" : "" },
+    // 标题与操作一行，说明另起一行：说明太长时挤在同一行会把按钮顶下去
     h(
       "div.bg-group-head",
       null,
       h("b", { text: title }),
-      h("span.bg-group-note", { text: note }),
       h("span.spacer"),
       h("span.bg-count", { text: "" }),
       clearBtn,
     ),
+    h("div.bg-group-note", { text: note }),
     h("div.bg-group-body", null, preview, strip),
     fileInput,
   );
+  const count = node.querySelector<HTMLElement>(".bg-count");
+  sync();
 
   // 拖拽上传：整块都能接，拖进来时给一圈高亮
   node.addEventListener("dragover", (event) => {
@@ -2275,15 +2386,6 @@ function backgroundGroup(
       sync();
     });
   });
-
-  // 数量跟着草稿走：每次 sync 后刷新一次
-  const count = node.querySelector<HTMLElement>(".bg-count");
-  const paintCount = (): void => {
-    if (count) count.textContent = urls.length > 0 ? `${urls.length} 张` : "未设置";
-  };
-  paintCount();
-  const observer = new MutationObserver(() => paintCount());
-  observer.observe(strip, { childList: true });
 
   return { node };
 }
@@ -2338,15 +2440,15 @@ async function uploadBackgrounds(
  * 既省数据库空间，也省每次打开页面时的流量。
  * 没有 createImageBitmap 的环境（老 Safari）退回 <img> 加载。
  */
-async function downscaleImage(file: File, maxWidth: number): Promise<Blob> {
+async function downscaleImage(file: File, maxWidth: number, avatar=false): Promise<Blob> {
   const bitmap: ImageBitmap | HTMLImageElement =
     typeof createImageBitmap === "function"
       ? await createImageBitmap(file)
       : await new Promise<HTMLImageElement>((resolve, reject) => {
           const image = new Image();
           const url = URL.createObjectURL(file);
-          image.onload = () => resolve(image);
-          image.onerror = () => reject(new Error("这张图读不出来，换一张试试"));
+          image.onload = () => {URL.revokeObjectURL(url);resolve(image)};
+          image.onerror = () => {URL.revokeObjectURL(url);reject(new Error("无法读取图片，请检查文件格式"))};
           image.src = url;
         });
 
@@ -2354,17 +2456,17 @@ async function downscaleImage(file: File, maxWidth: number): Promise<Blob> {
   const height = bitmap instanceof HTMLImageElement ? bitmap.naturalHeight : bitmap.height;
   if (width <= 0 || height <= 0) throw new Error("这张图读不出来，换一张试试");
 
-  const scale = Math.min(1, maxWidth / width);
+  const scale = Math.min(1, maxWidth / (avatar?Math.max(width,height):width));
   const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.round(width * scale));
   canvas.height = Math.max(1, Math.round(height * scale));
   const context = canvas.getContext("2d");
   if (!context) throw new Error("浏览器不支持本地压缩，请改用外链地址");
   context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  if (bitmap instanceof ImageBitmap) bitmap.close();
+  if ("close" in bitmap) bitmap.close();
 
   const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob(resolve, "image/jpeg", 0.85),
+    canvas.toBlob(resolve, avatar?"image/webp":"image/jpeg", 0.85),
   );
   if (!blob) throw new Error("压缩失败，请改用外链地址");
   return blob;
@@ -2450,6 +2552,7 @@ async function save(
   draft: SettingsDraft,
   loaded: AdminSettings,
   button: HTMLButtonElement,
+  section:string|null,
 ): Promise<void> {
   const apiUrls = draft.musicApiUrls
     .map((url) => url.trim())
@@ -2458,7 +2561,7 @@ async function save(
     1,
     Math.max(0, Number(draft.musicDefaultVolume.value) || 0),
   );
-  if (draft.musicEnabled) {
+  if (section==="appearance" && draft.musicEnabled) {
     if (
       draft.musicSource.value === "local" &&
       !draft.musicLocalDir.value.trim() &&
@@ -2475,11 +2578,11 @@ async function save(
       return;
     }
   }
-  if (apiUrls.length > 10) {
+  if (section==="appearance" && apiUrls.length > 10) {
     toastError("音乐 API 最多 10 个");
     return;
   }
-  if (draft.musicSource.value === "api") {
+  if (section==="appearance" && draft.musicSource.value === "api") {
     for (const url of apiUrls) {
       if (!/^https?:\/\//i.test(url)) {
         toastError(`音乐 API 地址要以 http:// 或 https:// 开头：${url}`);
@@ -2488,7 +2591,7 @@ async function save(
     }
   }
   const plazaCollections = new Map<string, number[]>();
-  for (const [index, collection] of draft.plazaCollections.entries()) {
+  if(section!=="login"&&section!=="images"&&section!=="mail")for (const [index, collection] of draft.plazaCollections.entries()) {
     const name = collection.name.trim();
     if (!name) {
       toastError(`第 ${index + 1} 个命名集合还没有填名称`);
@@ -2521,10 +2624,12 @@ async function save(
   }
 
   // 随机图来源是合集时，两种挑法都得有东西可挑，否则存下去壁纸一直是空的
-  if (draft.backgroundMode.value === "random") {
+  if (section==="appearance" && draft.backgroundMode.value === "random") {
     const sides: Array<[string, RandomSourceDraft]> = [
-      ["桌面端", draft.randomDesktop],
-      ["移动端", draft.randomMobile],
+      ["桌面端亮色", draft.randomLight],
+      ["移动端亮色", draft.randomLightMobile],
+      ["桌面端暗色", draft.randomDark],
+      ["移动端暗色", draft.randomDarkMobile],
     ];
     for (const [label, side] of sides) {
       if (side.source.value !== "collection") continue;
@@ -2550,13 +2655,13 @@ async function save(
   // 邮件段单独判断：只有真的动过才提交。
   // 以前是无条件校验「SMTP 服务器与发信邮箱都要填」，结果是邮件没配好的站
   // 连广场列数、上传上限这类无关设置都保存不了——报错还指向邮件字段，莫名其妙。
-  const mailChanged = mailDirty(draft, loaded);
+  const mailChanged = section==="mail" && mailDirty(draft, loaded);
   if (mailChanged && (!draft.fromEmail.value.trim() || !draft.smtpHost.value.trim())) {
     toastError("要启用邮件功能，SMTP 服务器与发信邮箱都要填。只想改其他设置的话，别动邮件这一栏。");
     return;
   }
   // 只改站名、上传上限之类的设置时，正在播放的背景音乐不该被打断。
-  const musicChanged = musicSourceDirty(draft, loaded);
+  const musicChanged = section==="appearance" && musicSourceDirty(draft, loaded);
 
   const body: {
     site: Record<string, unknown>;
@@ -2571,6 +2676,7 @@ async function save(
     site: {
       name: draft.siteName.value.trim(),
       base_url: draft.baseUrl.value.trim().replace(/\/+$/, ""),
+      site_mode: draft.siteMode.value,
       plaza_public: draft.plazaPublic,
       plaza_grid_columns: Number(draft.plazaColumns.value) || 3,
       plaza_auto_refresh_seconds: autoRefreshSeconds(draft.plazaAutoRefresh),
@@ -2584,7 +2690,6 @@ async function save(
       plaza_album_ids: [...draft.plazaAlbumIds],
       plaza_collections: Object.fromEntries(plazaCollections),
       recycle_retention_days: Math.min(365, Math.max(0, intOf(draft.recycleRetention))),
-      require_login_to_upload: draft.requireLogin,
       register_enabled: draft.registerEnabled,
       email_domains: draft.emailDomains.value.trim(),
       maintenance_enabled: draft.maintenanceEnabled,
@@ -2620,20 +2725,29 @@ async function save(
     appearance: {
       backgrounds: draft.backgrounds,
       backgrounds_mobile: draft.backgroundsMobile,
+      backgrounds_dark: draft.backgroundsDark,
+      backgrounds_mobile_dark: draft.backgroundsMobileDark,
       background_opacity: Math.min(1, Math.max(0, Number(draft.backgroundOpacity.value) / 100)),
+      card_opacity: Math.min(100, Math.max(0, Number(draft.cardOpacity.value))),
       background_blur: Math.min(40, Math.max(0, intOf(draft.backgroundBlur))),
       background_mode: draft.backgroundMode.value,
       background_interval: Math.min(3600, Math.max(3, intOf(draft.backgroundInterval))),
-      background_random_source: draft.randomDesktop.source.value,
-      background_random_collection: draft.randomDesktop.collection.value,
-      background_random_albums: [...draft.randomDesktop.albums],
-      background_random_api: draft.randomDesktop.api.value.trim(),
-      background_random_source_mobile: draft.randomMobile.source.value,
-      background_random_collection_mobile: draft.randomMobile.collection.value,
-      background_random_albums_mobile: [...draft.randomMobile.albums],
-      background_random_api_mobile: draft.randomMobile.api.value.trim(),
-      default_avatars: draft.defaultAvatars,
-      default_avatar_album: Number(draft.defaultAvatarAlbum.value) || 0,
+      background_random_source: draft.randomLight.source.value,
+      background_random_collection: draft.randomLight.collection.value,
+      background_random_albums: [...draft.randomLight.albums],
+      background_random_api: draft.randomLight.api.value.trim(),
+      background_random_source_mobile: draft.randomLightMobile.source.value,
+      background_random_collection_mobile: draft.randomLightMobile.collection.value,
+      background_random_albums_mobile: [...draft.randomLightMobile.albums],
+      background_random_api_mobile: draft.randomLightMobile.api.value.trim(),
+      background_random_source_dark: draft.randomDark.source.value,
+      background_random_collection_dark: draft.randomDark.collection.value,
+      background_random_albums_dark: [...draft.randomDark.albums],
+      background_random_api_dark: draft.randomDark.api.value.trim(),
+      background_random_source_mobile_dark: draft.randomDarkMobile.source.value,
+      background_random_collection_mobile_dark: draft.randomDarkMobile.collection.value,
+      background_random_albums_mobile_dark: [...draft.randomDarkMobile.albums],
+      background_random_api_mobile_dark: draft.randomDarkMobile.api.value.trim(),
     },
     music: {
       enabled: draft.musicEnabled,
@@ -2685,7 +2799,13 @@ async function save(
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 20000);
   try {
-    await request("/admin/settings", { method: "PUT", json: body, signal: controller.signal });
+    const patch=section==="mail"?{mail:body.mail}
+      :section==="login"?{session:body.session}
+      :section==="images"?{thumb:body.thumb,security:body.security,moderation:body.moderation}
+      :section==="appearance"?{appearance:body.appearance,music:body.music}
+      :{site:body.site};
+    if(section==="mail"&&!mailChanged){toastOk("邮件配置没有变化");return}
+    await request("/admin/settings", { method: "PUT", json: patch, signal: controller.signal });
     toastOk("设置已保存");
     // 站点身份与歌单都在后台刷新，不让保存按钮等第三方音乐接口。
     // 站名、背景图来自 /site，单文件上限与格式来自 /me。

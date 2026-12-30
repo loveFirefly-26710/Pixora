@@ -176,7 +176,7 @@ impl AppState {
         let mut sources: Vec<&str> = Vec::new();
         for url in api_urls {
             let url = url.trim();
-            if !url.is_empty() && !sources.iter().any(|existing| *existing == url) {
+            if !url.is_empty() && !sources.contains(&url) {
                 sources.push(url);
             }
         }

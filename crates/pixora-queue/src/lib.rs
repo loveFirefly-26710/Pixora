@@ -60,7 +60,43 @@ impl Default for QueueConfig {
 /// 启动后台任务。返回的任务句柄在进程退出时被丢弃即可。
 pub fn spawn(state: Arc<AppState>, config: QueueConfig) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
+    handles.push(tokio::spawn(pixora_core::hooks::worker(state.clone())));
     let state = state;
+    handles.push(tokio::spawn({
+        let state = state.clone();
+        async move {
+            let mut tick = 0;
+            loop {
+                if tick == 0 {
+                    if let Err(e) = state.traffic.prune(state.repo.db()).await {
+                        tracing::warn!(error=%e,"过期流量统计清理失败");
+                    }
+                }
+                tick = (tick + 1) % 120;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                if let Err(e) = state.traffic.persist(state.repo.db()).await {
+                    tracing::warn!(error=%e,"流量统计保存失败");
+                }
+            }
+        }
+    }));
+
+    handles.push(tokio::spawn({
+        let state = state.clone();
+        async move {
+            loop {
+                let wait = match state.recycle_due_images().await {
+                    Ok(100) => 1,
+                    Ok(_) => 60,
+                    Err(e) => {
+                        tracing::warn!(error=%e,"定时回收扫描失败");
+                        60
+                    }
+                };
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
+        }
+    }));
 
     // 1. 启动清理
     handles.push(tokio::spawn({
@@ -166,6 +202,7 @@ pub fn spawn(state: Arc<AppState>, config: QueueConfig) -> Vec<tokio::task::Join
             // 就是糊的，让它们自己跟上新尺寸，不必等管理员想起来点「重算缩略图」。
             // 分批做，每批之间让出时间片；跑完就退出这个内层循环，之后交给轮询兜着
             loop {
+                if !state.settings.bool("jobs.thumbs",true).await.unwrap_or(false){break}
                 match thumbs::refresh_small_thumbs(&state, 40).await {
                     Ok(0) => break,
                     Ok(count) => tracing::info!(count, "把偏小的缩略图重算了一批"),
@@ -181,12 +218,17 @@ pub fn spawn(state: Arc<AppState>, config: QueueConfig) -> Vec<tokio::task::Join
                 // 重算进行中时用短间隔：默认那一轮是五分钟，管理员点了按钮不该干等
                 let wait = if regen_running { 3 } else { interval };
                 tokio::time::sleep(Duration::from_secs(wait)).await;
-                match thumbs::backfill(&state, 8).await {
+                let auto=state.settings.bool("jobs.thumbs",true).await.unwrap_or(false);
+                if auto {match thumbs::backfill(&state, 8).await {
                     Ok(0) => {}
-                    Ok(count) => tracing::info!(count, "服务端兜底生成了缩略图"),
+                    Ok(count) => {
+                        tracing::info!(count, "服务端兜底生成了缩略图");
+                        state.audit_detail("thumbs.run",None,format!("补齐 {count} 张"),Default::default(),None).await;
+                    },
                     Err(err) => tracing::warn!(error = %err, "缩略图兜底失败"),
                 }
                 // 管理员点过「重算缩略图」就把游标往前推；没点过时这一步立刻返回 0
+                }
                 match thumbs::regenerate_batch(&state, 20).await {
                     Ok(0) => {}
                     Ok(count) => {
@@ -205,6 +247,7 @@ pub fn spawn(state: Arc<AppState>, config: QueueConfig) -> Vec<tokio::task::Join
                 }
                 // 顺带把「缩略图偏小」的收一批（旧客户端传上来的那种）。
                 // 有活可干就按短间隔继续，别让一批老图等上几个小时
+                if !auto { continue }
                 match thumbs::refresh_small_thumbs(&state, 20).await {
                     Ok(0) => {}
                     Ok(count) => {

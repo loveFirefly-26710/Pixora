@@ -30,6 +30,7 @@ base64.workspace = true
 hex.workspace = true
 hmac.workspace = true
 sha1.workspace = true
+sha2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # 读取 Windows「Internet 选项」里的用户级系统代理。reqwest 只认环境变量，

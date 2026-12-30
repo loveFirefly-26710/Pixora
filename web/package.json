@@ -1,17 +1,23 @@
 {
   "name": "pixora-web",
   "private": true,
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "Pixora 前端：无框架、零运行时依赖，构建产物用 rust-embed 打进二进制",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "build": "node build.mjs --production",
+    "build:report": "node build.mjs --production --report",
     "dev": "node build.mjs --watch",
+    "test": "node --test workflow.test.mjs roaming.test.mjs",
+    "test:plaza": "node ../scripts/plaza-check.mjs",
+    "test:plaza-load": "node ../scripts/plaza-load.mjs",
+    "test:ui": "node ../scripts/ui-check.mjs",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "esbuild": "^0.24.0",
+    "playwright-core": "1.64.1",
     "typescript": "^5.6.0"
   }
 }

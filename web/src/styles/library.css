@@ -1,0 +1,84 @@
+/* 图库主操作与图片浏览 */
+.gallery-head { padding: 12px 0 18px; border-bottom: 0 }
+.gallery-head .px-gallery-heading h1 { font-family: inherit; font-weight: 650; letter-spacing: .02em }
+.library-usage { display: block; margin-top: 9px; width: 100%; height: 4px; appearance: none; border: none; border-radius: 6px; overflow: hidden; background: var(--border) }
+.library-usage::-webkit-progress-bar { background: var(--border) }
+.library-usage::-webkit-progress-value { background: var(--primary) }
+.library-usage::-moz-progress-bar { background: var(--primary) }
+.app .library-more { display: none }
+.app .library-search { display: grid; grid-template-columns: minmax(0,1fr) minmax(140px,185px) auto auto; gap: 10px; align-items: start; margin: 0 0 12px }
+.library-search svg,.library-views svg,.library-star svg { width: 18px; height: 18px; flex: none }
+.library-query { display: flex; gap: 6px; align-items: center; height: 44px; padding: 4px 4px 4px 13px; color: var(--muted); border-radius: 12px; border: 1px solid var(--border2); background: var(--surface-solid) }
+.library-query:focus-within { outline: 2px solid var(--primary); outline-offset: 1px }
+.app .library-query input.f { padding-inline: 4px; border: 0; outline: none; box-shadow: none; background: transparent; height: 34px }
+.app .library-query button { min-height: 34px; padding: 5px 18px; border-radius: 9px; white-space: nowrap }
+.library-search .ff-advanced { display: contents }
+.library-search .library-reset { grid-row: 1; grid-column: 4 }
+.library-search summary { grid-row: 1; grid-column: 3 }
+.library-search .ff-advanced::details-content { display: contents }
+.library-search .ff-advanced:not([open]) .px-filter { display: none }
+.library-search .ff-advanced summary,.library-search > .f,.app .library-search > .btn {
+  height: 44px; padding: 0 15px; border: 1px solid var(--border2); border-radius: 11px;
+  font-size: 14px; font-weight: 500; background-color: var(--surface-solid); color: var(--text)
+}
+.library-search .ff-advanced summary { display: flex; gap: 7px; align-items: center; cursor: pointer }
+.library-search .ff-advanced summary::-webkit-details-marker { display: none }
+.library-search .ff-advanced[open] summary,.library-search summary:hover { border-color: var(--primary); color: var(--primary) }
+.library-search .ff-advanced .px-filter { grid-column: 1/-1; grid-row: 2; display: grid; gap: 10px; margin: 0; padding: 14px; background: var(--surface); border-radius: 12px; border: 1px solid var(--border) }
+.library-search .px-filter label { min-width: 0; display: grid; gap: 6px; color: var(--muted) }
+.library-chips { display: flex; flex-wrap: wrap; gap: 6px }
+.library-chips button { font: inherit; font-size: 13px; padding: 5px 10px; border: 1px solid var(--border); color: var(--primary); background: var(--surface-solid); border-radius: 24px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 100%; cursor: pointer }
+.library-bar { display: flex; align-items: center; justify-content: flex-end; gap: 14px; min-height: 38px; margin-top: 12px }
+.library-bar .tip { margin: 0; font-variant-numeric: tabular-nums }
+.library-views { display: flex; padding: 3px; border-radius: 10px; background: var(--surface-solid); border: 1px solid var(--border) }
+.library-views button { display: grid; place-items: center; width: 36px; height: 30px; border-radius: 7px; background: transparent; color: var(--muted); border: none; cursor: pointer }
+.library-views button[aria-pressed=true] { color: var(--primary); background: var(--primary-soft) }
+.library-bar > .px-bulk { margin: 0 auto 0 0 }
+.library-bar + .px-bulk:has(b) { margin: 8px 0 14px }
+.app .px-wall { margin-top: 12px; align-items: start; grid-auto-rows: 1px; row-gap: 0 }
+.app .px-wall .px-tile { display: block; border-radius: 14px; transition: border-color .16s, box-shadow .16s }
+.app .px-wall .px-tile:hover { border-color: var(--border-strong); box-shadow: var(--shadow-soft) }
+.app .px-wall .px-tile :is(b,small) { padding-inline: 13px }
+.app .px-wall .px-tile small { display: flex; align-items: center; gap: 8px; padding-block: 5px 12px; font-size: 12px; font-variant-numeric: tabular-nums }
+.px-wall time { margin-left: auto }
+.px-wall .published { color: var(--primary); font-weight: 600 }
+.library-star { display: none; color: var(--primary) }
+.starred .library-star { display: grid; place-items: center; width: 30px; height: 30px; position: absolute; right: 9px; top: 9px; border-radius: 50%; background: var(--surface-solid) }
+.library-star svg { fill: currentColor; width: 15px }
+.app .px-wall.library-list { display: flex; flex-direction: column; gap: 7px }
+.app .px-wall.library-list .px-tile { display: grid; grid-template-columns: 24px 62px minmax(0,1fr) minmax(240px,32%) 32px; align-items: center; gap: 14px; padding: 9px 14px; margin: 0; width: 100% }
+.app .library-list .px-tile img { height: 54px; object-fit: cover; border-radius: 7px }
+.app .library-list .px-tile :is(b,small) { padding: 0 }
+.app .library-list .px-pick { position: static; margin: 0 }
+.app .library-list .library-star { top: calc(50% - 15px) }
+.app .library-list small { justify-content: space-between }
+.library-list time { margin: 0 }
+.library-empty:not([hidden]) { text-align: center; margin: 18px auto; padding: 46px 16px; background: var(--surface); border: 1px dashed var(--border2); border-radius: 18px }
+.library-empty svg { width: 42px; height: 42px; color: var(--primary) }
+.library-empty h2 { font-size: 18px; margin: 12px 0 0 }
+.library-empty .tip { margin: 8px auto 18px }
+.app .gallery-next:not([hidden]) { display: flex; margin: 16px auto; padding-inline: 32px }
+@media(max-width:767px) {
+  .gallery-head { padding: 6px 0 14px; gap: 10px }
+  .gallery-head .px-gallery-heading .tip { font-size: 12px }
+  .app .gallery-head .library-more { display: inline-flex; padding: 6px 9px; flex: none }
+  .app .library-tools:not(.expanded) { display: none }
+  .app .library-search { grid-template-columns: minmax(0,1fr) auto auto; gap: 7px; margin: 0 0 8px }
+  .library-query { grid-column: 1/-1 }
+  .library-search .library-reset { grid-row: 2; grid-column: 3 }
+  .library-search summary { grid-row: 2; grid-column: 2 }
+  .library-search .ff-advanced .px-filter { grid-row: 3; grid-template-columns: repeat(2,minmax(0,1fr)); padding: 10px }
+  .library-search .ff-advanced summary,.app .library-search > :is(.btn,.f) { height: 38px; padding-inline: 12px; font-size: 13px }
+  .app .px-wall .px-tile :is(b,small) { padding-inline: 9px }
+  .app .px-wall:not(.library-list) time { display: none }
+  .app .px-wall.library-list .px-tile { grid-template-columns: 22px 54px minmax(0,1fr); gap: 4px 9px; padding: 9px }
+  .app .library-list .px-tile :is(b,small) { grid-column: 3; padding: 0 }
+  .app .library-list .px-tile b { padding-right: 25px }
+  .app .library-list .px-tile small { font-size: 11px; gap: 3px }
+  .app .library-list .px-tile :is(img,input) { grid-row: 1/3 }
+  .app .library-list .library-star { right: 6px; top: 3px }
+  .library-bar { flex-wrap: wrap; gap: 7px; margin-top: 8px }
+}
+
+.library-validation { color: var(--danger); font-size: 14px; margin-bottom: 10px }
+.app .library-search [aria-invalid=true] { border-color: var(--danger) }

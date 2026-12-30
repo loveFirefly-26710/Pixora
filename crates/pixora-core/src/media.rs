@@ -255,8 +255,12 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
 
 /// 读图片尺寸。认得出来的格式给出真实值，认不出来就返回 `None`——
 /// 尺寸只是展示优化，缺了不该让上传失败。
+///
+/// 返回的是显示尺寸。JPEG 带 EXIF 方向标记时，浏览器会先把图转正再画，
+/// 转 90° 的那几种（5–8）宽高是对调的。这里跟着对调，否则列表按竖图留位、
+/// 浏览器按横图画，图就被裁掉两边。
 pub fn dimensions(bytes: &[u8], mime: &str) -> Option<(u32, u32)> {
-    match mime {
+    let size = match mime {
         "image/png" | "image/apng" => png_dimensions(bytes),
         "image/jpeg" => jpeg_dimensions(bytes),
         "image/gif" => gif_dimensions(bytes),
@@ -268,7 +272,100 @@ pub fn dimensions(bytes: &[u8], mime: &str) -> Option<(u32, u32)> {
         "image/jxl" => jxl_dimensions(bytes),
         "image/svg+xml" => svg_dimensions(bytes),
         _ => image_crate_dimensions(bytes),
+    }?;
+    Some(match exif_orientation(bytes) {
+        // 5–8 是「转 90° / 270°」，外加镜像；这两种显示出来宽高互换
+        5..=8 => (size.1, size.0),
+        _ => size,
+    })
+}
+
+/// 从 EXIF 里读方向标记（1–8），读不到就当 1（正常）。
+///
+/// 只认 JPEG 的 APP1/Exif 段：PNG、WebP 里虽然也能放 EXIF，但主流浏览器
+/// 对它们不按方向旋转，跟着转反而会把图放歪。
+fn exif_orientation(bytes: &[u8]) -> u8 {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return 1;
     }
+    let mut index = 2usize;
+    while index + 4 <= bytes.len() {
+        if bytes[index] != 0xFF {
+            index += 1;
+            continue;
+        }
+        let marker = bytes[index + 1];
+        // 填充字节与无长度的标记
+        if marker == 0xFF {
+            index += 1;
+            continue;
+        }
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            index += 2;
+            continue;
+        }
+        let Some(length_bytes) = bytes.get(index + 2..index + 4) else {
+            return 1;
+        };
+        let Some(segment_len) = be_u16(length_bytes) else {
+            return 1;
+        };
+        let segment_len = segment_len as usize;
+        if segment_len < 2 {
+            return 1;
+        }
+        let start = index + 4;
+        let end = (index + 2 + segment_len).min(bytes.len());
+        // APP1 里以 "Exif\0\0" 开头的才是 EXIF；XMP 也走 APP1，要跳过
+        if marker == 0xE1 && bytes.get(start..start + 6) == Some(&b"Exif\0\0"[..]) {
+            return parse_tiff_orientation(&bytes[start + 6..end]).unwrap_or(1);
+        }
+        // 图像数据开始了，后面不会再有 APP1
+        if marker == 0xDA {
+            return 1;
+        }
+        index += 2 + segment_len;
+    }
+    1
+}
+
+/// 在 TIFF 头里找 IFD0 的 Orientation（0x0112）。
+fn parse_tiff_orientation(tiff: &[u8]) -> Option<u8> {
+    let header = tiff.get(0..2)?;
+    let little_endian = if header == b"II" {
+        true
+    } else if header == b"MM" {
+        false
+    } else {
+        return None;
+    };
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let raw = tiff.get(offset..offset + 2)?;
+        Some(if little_endian {
+            u16::from_le_bytes([raw[0], raw[1]])
+        } else {
+            u16::from_be_bytes([raw[0], raw[1]])
+        })
+    };
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let raw = tiff.get(offset..offset + 4)?;
+        Some(if little_endian {
+            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+        } else {
+            u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
+        })
+    };
+    let ifd_offset = read_u32(4)? as usize;
+    let count = read_u16(ifd_offset)? as usize;
+    for index in 0..count.min(64) {
+        let entry = ifd_offset + 2 + index * 12;
+        if read_u16(entry)? != 0x0112 {
+            continue;
+        }
+        let value = read_u16(entry + 8)?;
+        return (1..=8).contains(&value).then_some(value as u8);
+    }
+    None
 }
 
 /// PNG: IHDR 紧跟在签名之后，宽高各 4 字节大端。
@@ -461,7 +558,7 @@ fn jxl_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         return None;
     }
     let height = 1
-        + (bytes[start] as u32 >> 4) as u32
+        + (bytes[start] as u32 >> 4)
         + ((bytes[start + 1] as u32) << 4)
         + ((bytes[start + 2] as u32 & 0x0F) << 12);
     let width = 1
@@ -943,9 +1040,60 @@ mod tests {
         assert_eq!(dimensions(&png, "image/png"), Some((4032, 3024)));
     }
 
+    /// 拼一张只够读尺寸的 JPEG：SOI + APP1(Exif 方向) + SOF0。
+    fn jpeg_with_orientation(width: u16, height: u16, orientation: u16) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"MM");
+        tiff.extend_from_slice(&42u16.to_be_bytes());
+        tiff.extend_from_slice(&8u32.to_be_bytes());
+        tiff.extend_from_slice(&1u16.to_be_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_be_bytes());
+        tiff.extend_from_slice(&3u16.to_be_bytes());
+        tiff.extend_from_slice(&1u32.to_be_bytes());
+        tiff.extend_from_slice(&orientation.to_be_bytes());
+        tiff.extend_from_slice(&[0, 0]);
+        tiff.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+
+        let mut out = vec![0xFF, 0xD8];
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&app1);
+
+        out.extend_from_slice(&[0xFF, 0xC0]);
+        out.extend_from_slice(&17u16.to_be_bytes());
+        out.push(8);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.push(3);
+        out.extend_from_slice(&[1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        out
+    }
+
     #[test]
-    fn reads_gif_dimensions() {
-        let mut gif = b"GIF89a".to_vec();
+    fn rotates_dimensions_by_exif_orientation() {
+        // 手机竖拍存成 1080×1920 并标「顺时针转 90°」，浏览器画出来是 1920×1080
+        let rotated = jpeg_with_orientation(1080, 1920, 6);
+        assert_eq!(dimensions(&rotated, "image/jpeg"), Some((1920, 1080)));
+
+        // 1 是正常方向，原样返回
+        let plain = jpeg_with_orientation(1080, 1920, 1);
+        assert_eq!(dimensions(&plain, "image/jpeg"), Some((1080, 1920)));
+
+        // 没有 EXIF 段的普通 JPEG 也要能读出尺寸
+        let bare = [0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0x04, 0x38, 0x07, 0x80]
+            .iter()
+            .copied()
+            .chain([3u8, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1])
+            .collect::<Vec<u8>>();
+        assert_eq!(dimensions(&bare, "image/jpeg"), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn reads_gif_dimensions() {        let mut gif = b"GIF89a".to_vec();
         gif.extend_from_slice(&320u16.to_le_bytes());
         gif.extend_from_slice(&200u16.to_le_bytes());
         gif.extend_from_slice(&[0u8; 4]);

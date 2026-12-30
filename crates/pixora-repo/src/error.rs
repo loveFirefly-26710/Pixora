@@ -2,6 +2,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum RepoError {
+    #[error("上传额度或权限已变化")]
+    QuotaChanged,
     #[error("数据库错误：{0}")]
     Sqlx(#[from] sqlx::Error),
 

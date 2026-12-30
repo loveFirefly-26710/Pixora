@@ -47,23 +47,6 @@ function installRequest<T>(path: string, options: RequestOptions = {}): Promise<
   });
 }
 
-/** 数据库类型。MariaDB 与 MySQL 共用驱动，提交时都写 mysql。 */
-const DRIVERS: Array<{ value: string; label: string; port: number | null; note: string }> = [
-  {
-    value: "postgres",
-    label: "PostgreSQL（默认）",
-    port: 5432,
-    note: "推荐：类型系统最严，条款与配额这类强约束字段不容易写歪。",
-  },
-  { value: "mysql", label: "MySQL", port: 3306, note: "" },
-  { value: "mysql", label: "MariaDB", port: 3306, note: "与 MySQL 共用同一套驱动，提交时按 mysql 处理。" },
-  {
-    value: "sqlite",
-    label: "SQLite（单文件，最省内存）",
-    port: null,
-    note: "单机小站够用，并发写入受限；「数据库名」填文件路径。",
-  },
-];
 
 /** 加载态。 */
 function loadingBlock(text: string): HTMLElement {
@@ -104,12 +87,6 @@ function emailProblem(value: string): string | null {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value) ? null : "邮箱格式看起来不对";
 }
 
-/** 需要回头改标签文字的字段（SQLite 的「数据库名」要变成文件路径）。 */
-function labeled(labelText: string, control: Node, tip?: string): { wrap: HTMLElement; label: HTMLLabelElement } {
-  const label = h("label.f", { text: labelText });
-  const wrap = h("div.fld", null, label, control, tip ? h("div.tip", { text: tip }) : null);
-  return { wrap, label };
-}
 
 /** 提交型按钮：请求期间禁用，避免连点提交两次。 */
 function actionButton(label: string, primary: boolean, task: () => Promise<void>): HTMLButtonElement {
@@ -162,7 +139,7 @@ function tokenGate(reload: () => void, error: string | null): HTMLElement {
   const input = textInput({
     type: "password",
     mono: true,
-    placeholder: "服务端启动日志里的安装口令",
+    placeholder: "输入安装口令",
   });
   const submit = h("button.btn.pri", { type: "button", text: "继续安装" });
   const go = (): void => {
@@ -188,7 +165,7 @@ function tokenGate(reload: () => void, error: string | null): HTMLElement {
       null,
       h("h4", { text: "安装口令" }),
       h("div.tip", {
-        text: "服务端启动日志会打印 install_token；也可以查看数据目录里的 install.token。口令只存在当前标签页，装完即清。",
+        text: "请使用部署时设置的 PIXORA_INSTALL_TOKEN。未设置时，打开服务器数据目录中的 install.token 读取口令。浏览器只在当前标签页暂存，安装完成后清除。",
       }),
       error ? qtip("err", "口令被拒绝", error) : null,
       field("安装口令", input),
@@ -232,17 +209,7 @@ function wizard(reload: () => void, status: InstallStatus): Node[] {
   const startStep = Math.min(5, Math.max(1, status.step || 1));
 
   // ---------- 各步的输入 ----------
-  const db = {
-    driver: select(
-      DRIVERS.map((item) => ({ value: item.value, label: item.label })),
-      status.env.db_driver || "postgres",
-    ),
-    host: textInput({ value: "127.0.0.1", mono: true }),
-    port: textInput({ value: "5432", mono: true }),
-    database: textInput({ value: "pixora", mono: true }),
-    username: textInput({ value: "pixora", mono: true }),
-    password: textInput({ type: "password" }),
-  };
+
   const admin = {
     email: textInput({ placeholder: "admin@example.com", mono: true }),
     password: textInput({ type: "password", placeholder: "至少 10 位，含大小写与数字" }),
@@ -280,7 +247,7 @@ function wizard(reload: () => void, status: InstallStatus): Node[] {
       kvRow("数据目录", status.env.data_dir || "—", true),
       kvRow("来源环境变量", status.env.env_source || "—", true),
       kvRow("数据库驱动", status.env.db_driver || "未配置", true),
-      kvRow("数据库连接串", status.env.db_dsn_set ? "已配置" : "未配置（在第 2 步填，或由环境变量注入）"),
+      kvRow("数据库连接串", status.env.db_dsn_set ? "已配置" : "未配置"),
       kvRow("主密钥", status.env.master_key_set ? "已配置" : "未配置", true),
       kvRow("已检测到的表", `${formatNumber(status.tables)} 张`, true),
     );
@@ -309,53 +276,8 @@ function wizard(reload: () => void, status: InstallStatus): Node[] {
 
   // ---------- 第 2 步：数据库 ----------
   const dbResult = h("div", { style: { marginTop: "10px" } });
-  const dbNameField = labeled("数据库名", db.database);
-  const dbUserField = labeled("用户名", db.username);
-  const dbHostRow = h("div.row", null, field("主机", db.host), field("端口", db.port));
-  const dbAuthRow = h("div.row", null, dbNameField.wrap, dbUserField.wrap);
-  const dbPasswordField = field("密码", db.password, "SQLite 不用密码");
-  const driverNote = h("div");
-
-  /** 结构与标签随驱动变：SQLite 只要一个文件路径。 */
-  const syncDriver = (): void => {
-    // select.value 区分不出 MySQL 与 MariaDB（值相同），用选项下标取精确的一条
-    const meta = DRIVERS[db.driver.selectedIndex] ?? DRIVERS[0];
-    const isSqlite = meta.value === "sqlite";
-    dbHostRow.style.display = isSqlite ? "none" : "";
-    dbUserField.wrap.style.display = isSqlite ? "none" : "";
-    dbPasswordField.style.display = isSqlite ? "none" : "";
-    dbNameField.label.textContent = isSqlite ? "数据库文件路径" : "数据库名";
-    mount(driverNote, ...(meta.note ? [h("div.tip", { text: meta.note })] : []));
-  };
-  db.driver.addEventListener("change", () => {
-    const meta = DRIVERS[db.driver.selectedIndex] ?? DRIVERS[0];
-    // 换驱动时把端口带回该类数据库的默认值，省得手改
-    if (meta.port !== null) db.port.value = String(meta.port);
-    if (meta.value === "sqlite" && !db.database.value.includes("/")) db.database.value = "./data/pixora.db";
-    if (meta.value !== "sqlite" && !/^\w+$/.test(db.database.value)) db.database.value = "pixora";
-    syncDriver();
-  });
-  syncDriver();
-
   const submitDatabase = async (): Promise<boolean> => {
-    const meta = DRIVERS[db.driver.selectedIndex] ?? DRIVERS[0];
-    const isSqlite = meta.value === "sqlite";
-    if (!db.database.value.trim()) {
-      toastError(isSqlite ? "数据库文件路径不能为空" : "数据库名不能为空");
-      return false;
-    }
-    if (!isSqlite && (!db.host.value.trim() || !db.username.value.trim())) {
-      toastError("主机与用户名不能为空");
-      return false;
-    }
-    const payload = {
-      driver: meta.value,
-      host: isSqlite ? null : db.host.value.trim(),
-      port: isSqlite ? null : Number(db.port.value.trim()) || null,
-      database: db.database.value.trim(),
-      username: isSqlite ? null : db.username.value.trim(),
-      password: isSqlite ? null : db.password.value,
-    };
+    const payload = { driver: status.env.db_driver };
     try {
       const result = await installRequest<{ ok: boolean; message: string }>("/install/database", {
         method: "POST",
@@ -382,13 +304,10 @@ function wizard(reload: () => void, status: InstallStatus): Node[] {
   const panel2 = cardNode(
     null,
     h("h4", { text: "数据库" }),
-    field("数据库类型", db.driver),
-    driverNote,
-    dbHostRow,
-    dbAuthRow,
-    dbPasswordField,
+    kvRow("当前数据库",status.env.db_driver,true),
+    kvRow("数据目录",status.env.data_dir,true),
     dbResult,
-    qtip("info", null, "存储路径不在这里填，由容器环境变量注入。本地直跑时默认取当前目录下的 ./data。"),
+    qtip("info", null, "此步骤检查服务正在使用的数据库。切换数据库请修改 PIXORA_DB_DRIVER 和 PIXORA_DB_DSN 后重启服务。"),
     stepFooter(
       actionButton("上一步", false, async () => {
         go(1);
@@ -406,7 +325,7 @@ function wizard(reload: () => void, status: InstallStatus): Node[] {
   const panel3 = cardNode(
     null,
     h("h4", { text: "管理员" }),
-    field("邮箱", admin.email, "这是唯一的超级管理员，密码丢了只能改数据库"),
+    field("邮箱", admin.email, "用于登录首个管理员账号，请确认邮箱可用"),
     field("密码", admin.password, "至少 10 位，且必须同时含大写字母、小写字母与数字"),
     field("站点名称", admin.siteName, "显示在导航与邮件里，之后可以在系统设置里改"),
     adminResult,
@@ -561,7 +480,7 @@ function wizard(reload: () => void, status: InstallStatus): Node[] {
   go(current);
 
   return [
-    pageHead("安装向导", "五步走完就能用。数据库可选 PostgreSQL、MySQL、MariaDB 或 SQLite。"),
+    pageHead("安装向导", "五步走完就能用。数据库连接由部署环境配置。"),
     stepBar,
     wrap,
   ];

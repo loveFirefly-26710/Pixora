@@ -31,8 +31,11 @@ export interface SiteInfo {
   upload_prefix: string;
   registration_open: boolean;
   registration_closed_reason: string | null;
-  /** 允许注册的邮箱域名白名单；空数组 = 不限域名 */
+  /** 允许注册的邮箱域名白名单；空数组关闭注册 */
   register_email_domains?: string[];
+  page_art?: Record<string,string>;
+  about?:string; feedback_enabled?:boolean;
+  site_mode?: "personal" | "public" | "gallery";
   plaza_public: boolean;
   formats: string[];
   max_file_bytes: number;
@@ -49,9 +52,15 @@ export interface SiteInfo {
   background: string | null;
   /** 多图背景的公开地址；有它时优先于 background */
   backgrounds?: string[];
-  /** 移动端背景；空数组表示沿用桌面端那一组 */
+  /** 移动端背景；空数组表示手机上没有壁纸 */
   backgrounds_mobile?: string[];
+  /** 暗色主题的桌面端背景；空数组表示暗色下没有壁纸 */
+  backgrounds_dark?: string[];
+  /** 暗色主题的移动端背景；空数组表示暗色手机上没有壁纸 */
+  backgrounds_mobile_dark?: string[];
   background_opacity?: number;
+  /** 壁纸上卡片的不透明度（百分比） */
+  card_opacity?: number;
   background_blur?: number;
   background_mode?: "single" | "slideshow" | "random";
   background_interval?: number;
@@ -62,7 +71,7 @@ export interface SiteInfo {
   maintenance?: { enabled: boolean; message: string };
   /** 站点默认头像：账号自己没设头像时用它，没配过是 null */
   default_avatar?: string | null;
-  /** 默认头像合集：前端每次会话随机取一张 */
+  /** 默认头像合集：按账号稳定选取一张 */
   default_avatars?: string[];
   /** 支持的登录方式：登录页、注册页与账号安全页都读它 */
   login_methods?: LoginMethods;
@@ -112,6 +121,8 @@ export interface SiteInfo {
 
 export interface UserLimits {
   api_per_minute: number;
+  api_read_per_minute?: number;
+  upload_per_hour?: number;
   upload_per_minute: number;
   upload_per_day: number;
   upload_bytes_per_day: number;
@@ -142,7 +153,19 @@ export interface ImpersonatorInfo {
   email: string;
 }
 
+export interface UserGroup {
+  id: number;
+  name: string;
+  quota_cap: number;
+  allow_upload: boolean;
+  allow_share: boolean;
+  allow_token: boolean;
+}
+
 export interface UserProfile {
+  nickname?:string;
+  invitations?:number;
+  group?: UserGroup | null;
   id: number;
   uid: string;
   email: string;
@@ -177,6 +200,7 @@ export interface UserProfile {
 
 /** 所有图片列表共用的形状。 */
 export interface ImageItem {
+  favorite?: boolean;
   id: number;
   title: string | null;
   original_name: string | null;
@@ -189,8 +213,8 @@ export interface ImageItem {
   height: number | null;
   album_id: number | null;
   album_name: string | null;
-  owner_uid: string;
-  owner_id: number;
+  owner_uid?: string;
+  owner_id?: number;
   visibility: "public" | "private";
   views: number;
   upload_time: string;
@@ -201,7 +225,7 @@ export interface ImageItem {
 }
 
 export interface ImageDetail extends ImageItem {
-  storage_driver: string;
+  storage_driver?: string;
   created_at: string;
   original_filename_visible: boolean;
   album: { id: number; name: string } | null;
@@ -209,6 +233,7 @@ export interface ImageDetail extends ImageItem {
 }
 
 export interface Album {
+  parent_id: number | null;
   id: number;
   name: string;
   slug: string;
@@ -317,6 +342,9 @@ export interface TermsPayload {
 }
 
 export interface AdminUserRow {
+  nickname?:string;
+  invitations?:number;
+  group_id?: number | null;
   /** 邮箱是否已验证：后台详情页的徽章读它 */
   email_verified?: boolean;
   /** 访客账号：不接受登录，详情页据此灰掉改邮箱、改角色、改密码 */
@@ -569,6 +597,7 @@ export interface AdminSettings {
   site: {
     name: string;
     base_url: string;
+    site_mode?: "personal" | "public" | "gallery";
     plaza_public: boolean;
     require_login_to_upload: boolean;
     register_enabled: boolean;
@@ -585,7 +614,7 @@ export interface AdminSettings {
       off: number;
       percent: number | null;
     };
-    /** 允许注册的邮箱域名白名单，逗号分隔；空 = 不限域名 */
+    /** 允许注册的邮箱域名白名单，逗号分隔；空清单关闭注册 */
     email_domains: string;
     plaza_grid_columns: number;
     /** 广场自动漫游间隔（秒）。0 = 关闭 */
@@ -670,20 +699,32 @@ export interface AdminSettings {
     background: string | null;
     backgrounds?: string[];
     backgrounds_mobile?: string[];
+    backgrounds_dark?: string[];
+    backgrounds_mobile_dark?: string[];
     background_opacity?: number;
+    card_opacity?: number;
     background_blur?: number;
     background_mode?: "single" | "slideshow" | "random";
     background_interval?: number;
-    background_random_source?: "plaza" | "collection" | "custom";
+    background_random_source?: "plaza" | "collection" | "custom" | "";
     background_random_collection?: string;
     background_random_api?: string;
     /** 手选的公开相册 id；非空时优先于命名集合 */
     background_random_albums?: number[];
     /** 移动端单独的一套，跟桌面端互不影响 */
-    background_random_source_mobile?: "plaza" | "collection" | "custom";
+    background_random_source_mobile?: "plaza" | "collection" | "custom" | "";
     background_random_collection_mobile?: string;
     background_random_albums_mobile?: number[];
     background_random_api_mobile?: string;
+    /** 暗色主题的两组；来源为空表示这一组不设置 */
+    background_random_source_dark?: "plaza" | "collection" | "custom" | "";
+    background_random_collection_dark?: string;
+    background_random_albums_dark?: number[];
+    background_random_api_dark?: string;
+    background_random_source_mobile_dark?: "plaza" | "collection" | "custom" | "";
+    background_random_collection_mobile_dark?: string;
+    background_random_albums_mobile_dark?: number[];
+    background_random_api_mobile_dark?: string;
     default_avatar: string | null;
     /** 默认头像合集（已解析成可访问地址） */
     default_avatars?: string[];
@@ -696,7 +737,7 @@ export interface AdminSettings {
     name: string;
     slug: string;
     owner_uid: string;
-    owner_email: string;
+    owner_nickname?:string;owner_email: string;
     image_count: number;
   }>;
   music?: {

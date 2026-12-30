@@ -35,7 +35,8 @@ pub async fn albums_list(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let rectx = request_context(&state, &headers, peer.addr()).await;
-    let auth = match crate::http::authenticate_optional(&state, &headers, rectx.ip.as_deref()).await {
+    let auth = match crate::http::authenticate_optional(&state, &headers, rectx.ip.as_deref()).await
+    {
         Ok(auth) => auth,
         Err(err) => return crate::http::error_response(err),
     };
@@ -79,13 +80,27 @@ pub async fn album_create(
         Ok(value) => value,
         Err(resp) => return resp,
     };
+    let parent = match body.get("parent_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(n) if n > 0 => Some(n),
+            _ => return bad_request("父相册 ID 无效"),
+        },
+    };
     let slug = field_opt_str(&body, "slug");
     let description = field_opt_str(&body, "description");
     let visibility = field_opt_str(&body, "visibility");
 
     let viewer = viewer_for(Some(&auth), false);
     match state
-        .create_album(&viewer, &name, slug.as_deref(), description.as_deref(), visibility.as_deref())
+        .create_album_in(
+            &viewer,
+            &name,
+            slug.as_deref(),
+            description.as_deref(),
+            visibility.as_deref(),
+            parent,
+        )
         .await
     {
         Ok(album) => finish::<pixora_core::albums::AlbumPayload>(Ok(album)),
@@ -193,7 +208,8 @@ pub async fn images_list(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let rectx = request_context(&state, &headers, peer.addr()).await;
-    let auth = match crate::http::authenticate_optional(&state, &headers, rectx.ip.as_deref()).await {
+    let auth = match crate::http::authenticate_optional(&state, &headers, rectx.ip.as_deref()).await
+    {
         Ok(auth) => auth,
         Err(err) => return crate::http::error_response(err),
     };
@@ -211,7 +227,20 @@ pub async fn images_list(
     });
 
     let viewer = viewer_for(auth.as_ref(), uid.is_some());
+    if ids.as_ref().is_some_and(|items| items.len() > 500) {
+        return crate::http::error_response(pixora_core::AppError::bad_request(
+            "一次最多查询 500 张图片，请分批操作",
+        ));
+    }
+    if let Err(err) = super::public::validate_discovery_query(parse_str(&query, "q"), &[]) {
+        return crate::http::error_response(err);
+    }
+    let library = match library_filter(&query) {
+        Ok(filter) => filter,
+        Err(e) => return crate::http::error_response(e),
+    };
     let q = ListQuery {
+        library,
         uid,
         album_id: parse_i64(&query, "album_id"),
         query: parse_str(&query, "q").map(str::to_string),
@@ -239,7 +268,8 @@ pub async fn image_detail(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let rectx = request_context(&state, &headers, peer.addr()).await;
-    let auth = match crate::http::authenticate_optional(&state, &headers, rectx.ip.as_deref()).await {
+    let auth = match crate::http::authenticate_optional(&state, &headers, rectx.ip.as_deref()).await
+    {
         Ok(auth) => auth,
         Err(err) => return crate::http::error_response(err),
     };
@@ -268,7 +298,8 @@ pub async fn image_view(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let rectx = request_context(&state, &headers, peer.addr()).await;
-    let auth = match crate::http::authenticate_optional(&state, &headers, rectx.ip.as_deref()).await {
+    let auth = match crate::http::authenticate_optional(&state, &headers, rectx.ip.as_deref()).await
+    {
         Ok(auth) => auth,
         Err(err) => return crate::http::error_response(err),
     };
@@ -296,6 +327,7 @@ pub async fn image_view(
 ///   - 键不存在 → 不改所属相册；
 ///   - `null`   → 移出相册（进「未分类」）；
 ///   - 数字     → 移动到该相册。
+///
 /// `field_opt_i64` 对前两种都返回 `None`，所以必须先用 `field_present` 分流。
 pub async fn image_update(
     State(state): State<Arc<AppState>>,
@@ -405,9 +437,11 @@ pub async fn images_batch(
     let visibility = field_opt_str(&body, "visibility");
     // `filter` 是「按范围操作」：`{"filter":{"album_id":7}}` 作用于该相册，
     // `{"filter":{}}`（或 album_id 为 null）作用于全部图片
-    let scope = body.get("filter").map(|value| pixora_core::images::BatchScope {
-        album_id: value.get("album_id").and_then(|item| item.as_i64()),
-    });
+    let scope = body
+        .get("filter")
+        .map(|value| pixora_core::images::BatchScope {
+            album_id: value.get("album_id").and_then(|item| item.as_i64()),
+        });
     let uid = parse_str(&query, "uid").map(str::to_string);
 
     let viewer = viewer_for(Some(&auth), uid.is_some());
@@ -443,7 +477,8 @@ pub async fn tags_list(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let rectx = request_context(&state, &headers, peer.addr()).await;
-    let auth = match crate::http::authenticate_optional(&state, &headers, rectx.ip.as_deref()).await {
+    let auth = match crate::http::authenticate_optional(&state, &headers, rectx.ip.as_deref()).await
+    {
         Ok(auth) => auth,
         Err(err) => return crate::http::error_response(err),
     };
@@ -456,8 +491,8 @@ pub async fn tags_list(
     let limit = parse_i64(&query, "limit").unwrap_or(100).clamp(1, 500);
     if parse_str(&query, "scope") == Some("plaza") {
         // 标签云与广场网格同口径：管理员限制的展示相册也要算进去
-        let plaza_album_ids = match state.settings.site(state.config.base_url.as_deref()).await {
-            Ok(site) => site.plaza_album_ids,
+        let plaza_album_ids = match state.plaza_album_scope(auth.is_some()).await {
+            Ok(ids) => ids,
             Err(err) => return crate::http::error_response(err),
         };
         return match state.repo.plaza_tags(limit, &plaza_album_ids).await {
@@ -566,7 +601,8 @@ pub async fn fs_tree(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let rectx = request_context(&state, &headers, peer.addr()).await;
-    let auth = match crate::http::authenticate_optional(&state, &headers, rectx.ip.as_deref()).await {
+    let auth = match crate::http::authenticate_optional(&state, &headers, rectx.ip.as_deref()).await
+    {
         Ok(auth) => auth,
         Err(err) => return crate::http::error_response(err),
     };
@@ -591,4 +627,113 @@ pub async fn fs_tree(
             )
             .await,
     )
+}
+
+pub(super) fn library_filter(
+    query: &std::collections::HashMap<String, String>,
+) -> pixora_core::Result<pixora_repo::repo::images::LibraryFilter> {
+    let invalid = || pixora_core::AppError::bad_request("图库筛选条件不正确");
+    let number = |key: &str| {
+        query
+            .get(key)
+            .map(|s| {
+                s.parse::<i64>()
+                    .ok()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(invalid)
+            })
+            .transpose()
+    };
+    let min_bytes = number("min_bytes")?;
+    let max_bytes = number("max_bytes")?;
+    let option = |key: &str, allowed: &[&str]| {
+        query
+            .get(key)
+            .map(|s| {
+                if allowed.contains(&s.as_str()) {
+                    Ok(s.clone())
+                } else {
+                    Err(invalid())
+                }
+            })
+            .transpose()
+    };
+    if matches!((min_bytes,max_bytes), (Some(a),Some(b)) if a>b) {
+        return Err(invalid());
+    }
+    Ok(pixora_repo::repo::images::LibraryFilter {
+        visibility: option("visibility", &["private", "public"])?,
+        mime: option(
+            "mime",
+            &[
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+                "image/gif",
+                "image/avif",
+                "image/svg+xml",
+                "image/heic",
+                "image/bmp",
+                "image/tiff",
+            ],
+        )?,
+        orientation: option("orientation", &["portrait", "landscape", "square"])?,
+        favorites: option("favorites", &["1", "0"])?.as_deref() == Some("1"),
+        min_bytes,
+        max_bytes,
+    })
+}
+
+pub async fn album_parent(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    m: Method,
+    p: PeerAddr,
+    Path(id): Path<i64>,
+    Json(b): Json<super::v2::Parent>,
+) -> Response {
+    let ctx = request_context(&s, &h, p.addr()).await;
+    let auth = match require_user(&s, &h, ctx.ip.as_deref(), &m).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::ensure_scope(&auth, "write") {
+        return e;
+    }
+    finish(s.move_album_under(auth.user.id, id, b.parent_id).await)
+}
+
+pub async fn recycling(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    m: Method,
+    p: PeerAddr,
+) -> Response {
+    let ctx = request_context(&s, &h, p.addr()).await;
+    let auth = match require_user(&s, &h, ctx.ip.as_deref(), &m).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::ensure_scope(&auth, "read") {
+        return e;
+    }
+    finish(s.recycling_list(auth.user.id).await)
+}
+
+pub async fn schedule(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    m: Method,
+    p: PeerAddr,
+    Json(b): Json<super::v2::Schedule>,
+) -> Response {
+    let ctx = request_context(&s, &h, p.addr()).await;
+    let auth = match require_user(&s, &h, ctx.ip.as_deref(), &m).await {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::ensure_scope(&auth, "write") {
+        return e;
+    }
+    finish(s.schedule_recycling(auth.user.id, &b.ids, b.hours).await)
 }

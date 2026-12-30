@@ -1,3 +1,4 @@
+import {accountLabel as displayUser} from "../core/state";
 /**
  * 后台 · 会话记录（`#/admin/sessions`）。
  *
@@ -70,8 +71,8 @@ export async function render(ctx: PageContext): Promise<void> {
   ctx.outlet.append(pad);
   pad.append(
     pageHead(
-      "会话记录",
-      "全站账号的会话 / cookie 记录。可按邮箱、UID、IP、设备或备注搜索，删除某条记录会让对应浏览器退出登录；「清理已结束记录」只删已下线与已过期的行。",
+      "登录会话",
+      "查看账号的登录设备。删除有效会话后，设备下次访问时需要重新登录。",
     ),
   );
 
@@ -79,6 +80,7 @@ export async function render(ctx: PageContext): Promise<void> {
     value: ctx.query.get("query") ?? "",
     placeholder: "搜索邮箱 / UID / IP / 设备 / 备注…",
   });
+  searchInput.setAttribute("aria-label","搜索登录会话");
   const searchBtn = h("button.btn.sm", { type: "button", text: "查询" });
   const clearBtn = h("button.btn.sm.dgr", { type: "button", text: "清理已结束记录" });
   const body = h("div");
@@ -91,10 +93,14 @@ export async function render(ctx: PageContext): Promise<void> {
     navigate(`/admin/sessions${query ? `?query=${encodeURIComponent(query)}` : ""}`, {
       replace: true,
     });
-    void load(1);
   };
 
+  let active: AbortController | undefined;
+  ctx.signal.addEventListener("abort",()=>active?.abort(),{once:true});
   async function load(page: number): Promise<void> {
+    if(ctx.signal.aborted)return;
+    active?.abort();
+    const {signal}=active=new AbortController();
     // 翻页、删记录都会走这里。已经有内容时不摆占位，免得页面塌一下
     // 把滚动位置带回顶部
     const restoreScroll = keepScroll();
@@ -103,8 +109,11 @@ export async function render(ctx: PageContext): Promise<void> {
     mount(foot);
     try {
       const result = await requestPage<AdminSessionRow>("/admin/sessions", {
+        signal,
         query: { query: currentQuery() || undefined, page },
       });
+      if(signal.aborted)return;
+      if (result.items.length === 0 && page>1) return load(Math.max(1,result.meta.total_pages));
       if (result.items.length === 0) {
         mount(body, emptyState("🔐", "没有匹配的会话记录。"));
         restoreScroll();
@@ -120,10 +129,10 @@ export async function render(ctx: PageContext): Promise<void> {
               null,
               h("button.btn.sm.gho", {
                 type: "button",
-                text: `u_${row.uid}`,
+                text:displayUser(row),
                 on: { click: () => navigate(`/admin/users/${row.user_id}`) },
               }),
-              h("div.mono", { style: { fontSize: "11.5px", color: "var(--muted)" }, text: row.email }),
+              h("div.mono", { style: { fontSize: "11.5px", color: "var(--muted)" }, text:"UID "+row.uid }),
             ),
             deviceCell(row),
             h("span.mono", { text: row.ip ?? "—" }),
@@ -131,7 +140,7 @@ export async function render(ctx: PageContext): Promise<void> {
               "span",
               { style: { display: "inline-flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
               badge(STATE_LABEL[row.state], STATE_TONE[row.state]),
-              row.remember ? badge("免登录", "info") : null,
+              row.remember && row.state==="active" ? badge("免登录", "info") : null,
               row.current ? badge("当前", "ok") : null,
             ),
             h("span", { text: relativeTime(row.last_seen_at) }),
@@ -145,19 +154,19 @@ export async function render(ctx: PageContext): Promise<void> {
       mount(foot, pagination(result.meta, (next) => void load(next)) ?? "");
       restoreScroll();
     } catch (err) {
-      mount(body, errorBlock(err, () => void load(page)));
+      if(!signal.aborted)mount(body, errorBlock(err, () => void load(page)));
     }
   }
 
   searchBtn.addEventListener("click", reload);
   searchInput.addEventListener("keydown", (event) => {
-    if ((event as KeyboardEvent).key === "Enter") reload();
+    if (event.key === "Enter" && !event.isComposing) reload();
   });
   clearBtn.addEventListener("click", async () => {
     const ok = await confirmDialog({
       title: "清理已结束的会话记录",
       message:
-        "全站已下线、已过期的会话记录会被删除。活跃会话与免登录记录不受影响；这一步不可撤销。",
+        "将永久删除全站已下线和已过期的记录，包含当前搜索范围外的记录。活跃和可恢复登录的会话会保留。",
       confirmText: "清理",
       danger: true,
     });
@@ -182,13 +191,9 @@ export async function render(ctx: PageContext): Promise<void> {
         null,
         h("div.fld", { style: { flex: "1 1 320px" } }, h("label.f", { text: "搜索" }), searchInput),
       ),
-      h("div.flexline", { style: { marginTop: "10px" } }, searchBtn, clearBtn),
-      qtip(
-        "info",
-        null,
-        "「免登录」是用户勾选「保持登录」后留下的长期 cookie；它仍能恢复登录，但已经超过活动窗口。" +
-          "删除记录等于让那台设备退出登录，用户下次打开需要重新输入密码。",
-      ),
+      h("div.flexline", { style: { marginTop: "10px",marginBottom:"12px" } }, searchBtn,
+        h("button.btn.sm",{type:"button",text:"清除筛选",hidden:!currentQuery(),on:{click:()=>{searchInput.value="";reload()}}}),clearBtn),
+      qtip("info",null,"「免登录」设备仍可自动登录。清理已结束记录只影响已下线和已过期的会话。"),
     ),
     h("div", { style: { marginTop: "14px" } }, body),
     foot,
@@ -216,8 +221,8 @@ function deleteButton(row: AdminSessionRow, reload: () => void): HTMLElement {
     const ok = await confirmDialog({
       title: "删除会话记录",
       message:
-        `${row.email} 在「${row.label?.trim() || row.device || "未知设备"}」上的这条记录会被删除。` +
-        "如果它仍然有效，对方的浏览器会立刻退出登录。",
+        `${displayUser(row)} 在「${row.label?.trim() || row.device || "未知设备"}」上的这条记录会被删除。` +
+        "如果会话仍然有效，该设备下次访问时需要重新登录。",
       confirmText: "删除",
       danger: true,
     });

@@ -65,33 +65,26 @@ impl Repo {
             .await
     }
 
-    /// 按原图哈希找这张图片的缩略图实体。
-    ///
-    /// 直链的形状是「原图哈希 + `?thumb=1`」：URL 里那个哈希标识的是这张图片，
-    /// 而缩略图是另算过哈希的一份实体，所以拿同一个哈希去 `kind = 'thumb'` 里查
-    /// 永远查不到——缩略图得顺着图片行找。
-    ///
-    /// 同一份原图可能被多人引用（去重），各自的缩略图编码参数可能不同，
-    /// 取一张就行。优先取还活着的引用：回收站里的图没必要再拿它的缩略图。
-    pub async fn find_thumb_blob_for_original(&self, sha256: &str) -> Result<Option<Blob>> {
+    /// 只从已授权的原图引用选择缩略图。公开响应不能使用其他人的私有缩略图。
+    pub async fn find_thumb_blob_for_original(
+        &self,
+        original_id: i64,
+        private_viewer: Option<&User>,
+    ) -> Result<Option<Blob>> {
+        let args = Args::new().int(original_id);
+        let (access, args) = match private_viewer {
+            None => ("deleted_at IS NULL AND visibility = 'public'", args),
+            Some(user) if user.is_admin() => ("1 = 1", args),
+            Some(user) => ("owner_id = ?", args.int(user.id)),
+        };
         let sql = format!(
-            "SELECT {} FROM blobs WHERE id = ( \
-                 SELECT i.thumb_blob_id FROM images i \
-                   JOIN blobs o ON o.id = i.blob_id \
-                  WHERE o.sha256 = ? AND o.kind = ? AND i.thumb_blob_id IS NOT NULL \
-                  ORDER BY CASE WHEN i.deleted_at IS NULL THEN 0 ELSE 1 END \
-                  LIMIT 1)",
+            "SELECT {} FROM blobs WHERE id = (
+                 SELECT thumb_blob_id FROM images
+                 WHERE blob_id = ? AND thumb_blob_id IS NOT NULL AND {access}
+                 ORDER BY CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END, id LIMIT 1)",
             Blob::COLUMNS
         );
-        let row = self
-            .db
-            .fetch_optional(
-                &sql,
-                Args::new()
-                    .text(sha256)
-                    .text(storage_kind::ORIGINAL),
-            )
-            .await?;
+        let row = self.db.fetch_optional(&sql, args).await?;
         row.as_ref().map(Blob::from_row).transpose()
     }
 
@@ -338,16 +331,16 @@ impl Repo {
             .db
             .fetch_all(
                 &format!(
-                    "SELECT uid, email, COUNT(*) AS total, {} AS bytes FROM ( \
-                        SELECT i.owner_id AS uid, u.email AS email, b.id AS bid, b.size AS size \
+                    "SELECT uid, nickname, email, COUNT(*) AS total, {} AS bytes FROM ( \
+                        SELECT i.owner_id AS uid, u.nickname AS nickname, u.email AS email, b.id AS bid, b.size AS size \
                           FROM images i JOIN blobs b ON b.id = i.blob_id \
                           JOIN users u ON u.id = i.owner_id WHERE {condition} \
                         UNION \
-                        SELECT i.owner_id, u.email, b.id, b.size \
+                        SELECT i.owner_id, u.nickname, u.email, b.id, b.size \
                           FROM images i JOIN blobs b ON b.id = i.thumb_blob_id \
                           JOIN users u ON u.id = i.owner_id \
                          WHERE {condition} AND i.thumb_blob_id IS NOT NULL \
-                     ) AS refs GROUP BY uid, email ORDER BY bytes DESC LIMIT ?",
+                     ) AS refs GROUP BY uid, nickname, email ORDER BY bytes DESC LIMIT ?",
                     self.db.dialect().sum_i64("size")
                 ),
                 Args::new().int(limit),
@@ -356,6 +349,7 @@ impl Repo {
         rows.iter()
             .map(|row| {
                 Ok(UserStorageStat {
+                    nickname:get_str(row,"nickname")?,
                     user_id: get_i64(row, "uid")?,
                     email: get_str(row, "email")?,
                     count: get_i64(row, "total")?,
@@ -558,7 +552,7 @@ impl Repo {
     /// 这条语句把计数拉回「实际引用」的事实：原图引用 + 缩略图引用。
     /// 逐行执行的是同一条 SQL，代价是一次全表扫描，放在每小时的对账里跑。
     pub async fn recompute_blob_ref_counts(&self) -> Result<u64> {
-        let actual = "((SELECT COUNT(*) FROM images i WHERE i.blob_id = blobs.id AND i.deleted_at IS NULL)                        + (SELECT COUNT(*) FROM images i WHERE i.thumb_blob_id = blobs.id AND i.deleted_at IS NULL))";
+        let actual = "((SELECT COUNT(*) FROM images i WHERE i.blob_id = blobs.id AND i.deleted_at IS NULL)                        + (SELECT COUNT(*) FROM images i WHERE i.thumb_blob_id = blobs.id AND i.deleted_at IS NULL) + (SELECT COUNT(*) FROM team_images ti WHERE ti.blob_id = blobs.id))";
         let sql = format!(
             "UPDATE blobs SET ref_count = {actual} WHERE ref_count <> {actual}"
         );

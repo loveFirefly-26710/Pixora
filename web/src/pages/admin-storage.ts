@@ -1,3 +1,4 @@
+import {accountLabel as displayUser} from "../core/state";
 /**
  * 存储管理（`#/admin/storage`）。
  *
@@ -174,8 +175,8 @@ export async function render(ctx: PageContext): Promise<void> {
 function view(reload: () => void, data: StorageAdmin): Node[] {
   return [
     pageHead(
-      "存储管理",
-      "默认存储类型、各后端配置、容量展示模式。存储路径由环境变量注入，界面上只做展示，不给改。",
+      "存储节点",
+      "设置默认节点和容量显示方式。存储路径由服务器环境变量指定。",
     ),
     h(
       "div",
@@ -457,7 +458,7 @@ function userShareChart(rows: Array<{ email: string; bytes: number }>): HTMLElem
         "div.user-share-item",
         null,
         h("span.dot", { style: { background: USER_COLORS[index % USER_COLORS.length] } }),
-        h("span.user-share-mail", { text: row.email, title: row.email }),
+        h("span.user-share-mail", { text: displayUser(row), title: displayUser(row) }),
         h("span.user-share-num", { text: `${percent}%` }),
         h("span.user-share-bytes", { text: formatBytes(row.bytes) }),
       ),
@@ -522,7 +523,7 @@ function distributionCard(reload: () => void, data: StorageAdmin): HTMLElement {
           h(
             "div.binned-user-row",
             null,
-            h("span.binned-user-mail", { text: row.email, title: row.email }),
+            h("span.binned-user-mail", { text: displayUser(row), title: displayUser(row) }),
             h("span.binned-user-num", { text: formatBytes(row.bytes) }),
             h("span.binned-user-count", { text: `${formatNumber(row.count)} 个实体` }),
           ),

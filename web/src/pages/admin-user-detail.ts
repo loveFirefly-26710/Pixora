@@ -83,7 +83,7 @@ export async function render(ctx: PageContext): Promise<void> {
     ),
   );
   pad.append(
-    pageHead("用户详情与处置", "改邮箱密码、调配额、暂停或封禁。每一步都写进审计日志。"),
+    pageHead("用户详情与处置", "管理邮箱、密码、存储配额和账号状态。修改会写入操作日志。"),
   );
 
   const body = h("div");
@@ -544,7 +544,7 @@ function actionsCard(detail: UserDetailPayload): HTMLElement {
     const ok = await confirmDialog({
       title: "删除账号",
       message:
-        `删除后 ${user.email}（u_${user.uid}）的相册、图片、令牌与会话一起消失，` +
+        `删除后 ${accountLabel(user)}的相册、图片、令牌与会话将清除，创建的团队同时解散，并向成员发送邮件，` +
         "不再被别人引用的文件当场从磁盘上删掉，且无法撤销。" +
         "<br>照着输入邮箱确认。",
       confirmText: "删除账号",
@@ -578,7 +578,7 @@ function actionsCard(detail: UserDetailPayload): HTMLElement {
       }),
       h("span.tip", {
         style: { margin: "0" },
-        text: "下面这张表随账号一起消失；「系统日志」里的那份不随账号删除，含登录记录与是谁操作的。",
+        text: "下面这张表随账号一起消失；「操作日志」里的那份不随账号删除，含登录记录与是谁操作的。",
       }),
     ),
     actions.length > 0
@@ -895,7 +895,7 @@ function rateLimitCard(detail: UserDetailPayload, reload: () => void): HTMLEleme
     h("div", { style: { marginTop: "12px" } }, save),
     errorLine,
     h("div.tip", {
-      text: "全局默认、超限处理与所有用户的额度都在「系统设置」里；这一栏只改这个账号自己的这几项。单张图片最大大小直接管住这个账号能传多大的图。",
+      text: "全局规则见「访问安全 → 请求限速」。这里的配置仅适用于当前账号。",
     }),
   );
 }
@@ -1089,7 +1089,7 @@ async function restoreUser(user: DetailUser, reload: () => void): Promise<void> 
   const ok = await confirmDialog({
     title: user.status === "banned" ? "解封账号" : "恢复账号",
     message:
-      `${user.email}（u_${user.uid}）恢复正常后可以重新登录并使用 API，` +
+      `${accountLabel(user)}恢复正常后可以重新登录并使用 API，` +
       "已被暂停的 API Token 自动恢复，不需要重新签发。",
     confirmText: "恢复正常",
   });

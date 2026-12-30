@@ -392,24 +392,32 @@ impl Repo {
         Ok(())
     }
 
-    /// 一批 UID → (uid, email)。账号历史要按操作人 id 补出「是谁做的」，
-    /// 一页几十条逐条查会变成 N+1。
-    pub async fn identities_for_ids(&self, ids: &[i64]) -> Result<std::collections::HashMap<i64, (String, String)>> {
+    /// 同一页内批量读取操作人与目标账号的当前标识，避免逐条查询。
+    pub async fn log_identities(
+        &self,
+        ids: &[i64],
+        targets: &[&str],
+    ) -> Result<std::collections::HashMap<i64, (String, String, String)>> {
         let mut out = std::collections::HashMap::new();
-        if ids.is_empty() {
-            return Ok(out);
+        let mut args = Args::new();
+        let mut conditions = Vec::new();
+        if !ids.is_empty() {
+            conditions.push(format!("id IN ({})", vec!["?"; ids.len()].join(",")));
+            for id in ids { args = args.int(*id); }
         }
-        let placeholders = vec!["?"; ids.len()].join(", ");
-        let sql = format!("SELECT id, uid, email FROM users WHERE id IN ({placeholders})");
-        let rows = self
-            .db
-            .fetch_all(&sql, ids.iter().fold(Args::new(), |args, id| args.int(*id)))
-            .await?;
-        for row in rows.iter() {
-            out.insert(
-                get_i64(row, "id")?,
-                (get_str(row, "uid")?, get_str(row, "email")?),
-            );
+        if !targets.is_empty() {
+            conditions.push(format!("uid IN ({})", vec!["?"; targets.len()].join(",")));
+            for uid in targets { args = args.text(*uid); }
+        }
+        if conditions.is_empty() { return Ok(out); }
+        let sql = format!("SELECT id,uid,email,nickname FROM users WHERE {}", conditions.join(" OR "));
+        for row in self.db.fetch_all(&sql, args).await? {
+            let email = get_str(&row, "email")?;
+            let mut nickname = get_str(&row, "nickname")?;
+            if nickname.is_empty() {
+                nickname = email.split('@').next().unwrap_or_default().to_owned();
+            }
+            out.insert(get_i64(&row, "id")?, (get_str(&row, "uid")?, email, nickname));
         }
         Ok(out)
     }
@@ -417,8 +425,8 @@ impl Repo {
     pub async fn update_user_role(&self, id: i64, role_value: &str) -> Result<()> {
         self.db
             .execute(
-                "UPDATE users SET role = ? WHERE id = ?",
-                Args::new().text(role_value).int(id),
+                "UPDATE users SET group_id = CASE WHEN role = ? THEN group_id ELSE NULL END, role = ? WHERE id = ?",
+                Args::new().text(role_value).text(role_value).int(id),
             )
             .await?;
         Ok(())
@@ -434,7 +442,33 @@ impl Repo {
     ///
     /// 顺序不能反：删完 `users` 就没有 image 行可依了。返回的实体交给调用方
     /// 回收物理文件。
+    pub async fn dissolve_team(&self,tx:&mut sqlx::Transaction<'_,sqlx::Any>,team:&str)->Result<()> {
+        let db=&self.db;
+        sqlx::query(&db.sql("UPDATE teams SET revision=revision+1 WHERE team_id=?")).bind(team).execute(&mut **tx).await?;
+        let recipients=sqlx::query(&db.sql("SELECT t.name,u.email FROM teams t JOIN team_members m ON m.team_id=t.team_id JOIN users u ON u.id=m.user_id WHERE t.team_id=? AND m.pending=0 AND m.user_id<>t.owner_id"))
+            .bind(team).fetch_all(&mut **tx).await?;
+        for row in recipients {
+            let now=now_ts();
+            let vars=serde_json::json!({"team":get_str(&row,"name")?}).to_string();
+            sqlx::query(&db.sql("INSERT INTO mail_outbox(to_email,template_name,vars,status,attempts,next_attempt_at,created_at) VALUES(?,'team_closed',?,'queued',0,?,?)"))
+                .bind(get_str(&row,"email")?).bind(vars).bind(&now).bind(&now).execute(&mut **tx).await?;
+        }
+        for query in ["UPDATE blobs SET ref_count=ref_count-1 WHERE ref_count>0 AND id IN (SELECT blob_id FROM team_images WHERE team_id=?)",
+          "DELETE FROM team_images WHERE team_id=?", "DELETE FROM teams WHERE team_id=?"] {
+            sqlx::query(&db.sql(query)).bind(team).execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+
     pub async fn delete_user(&self, id: i64) -> Result<Vec<PurgedBlobs>> {
+        self.delete_user_inner(id,None).await
+    }
+
+    pub async fn delete_verified_user(&self,user:&User)->Result<Vec<PurgedBlobs>>{
+        self.delete_user_inner(user.id,Some(user)).await
+    }
+
+    async fn delete_user_inner(&self,id:i64,verified:Option<&User>)->Result<Vec<PurgedBlobs>>{
         let rows = self
             .db
             .fetch_all(
@@ -452,12 +486,23 @@ impl Repo {
 
         let mut tx = self.db.pool().begin().await?;
         // 活引用才占着计数；进过回收站的在软删时已经还过了
+        if let Some(u)=verified{
+            // Recheck the verified identity while holding the account row lock.
+            sqlx::query(&self.db.sql("UPDATE users SET closure_after=closure_after WHERE id=?")).bind(id).execute(&mut *tx).await?;
+            sqlx::query(&self.db.sql("SELECT id FROM users WHERE id=? AND role='user' AND status='active' AND email=? AND password_hash=? AND totp_enabled=? AND COALESCE(totp_secret,'')=?"))
+                .bind(id).bind(&u.email).bind(&u.password_hash).bind(i64::from(u.totp_enabled)).bind(u.totp_secret.as_deref().unwrap_or("")).fetch_one(&mut *tx).await?;
+        }
+        let owned = sqlx::query(&self.db.sql("SELECT team_id FROM teams WHERE owner_id=? ORDER BY team_id"))
+            .bind(id).fetch_all(&mut *tx).await?;
+        for row in owned {
+            self.dissolve_team(&mut tx, &get_str(&row,"team_id")?).await?;
+        }
         for column in ["blob_id", "thumb_blob_id"] {
             let sql = format!(
                 "UPDATE blobs SET ref_count = ( \
                      SELECT COUNT(*) FROM images i WHERE i.{column} = blobs.id \
                        AND i.deleted_at IS NULL AND i.owner_id <> ? \
-                 ) WHERE id IN (SELECT {column} FROM images WHERE owner_id = ? AND {column} IS NOT NULL)"
+                 ) + (SELECT COUNT(*) FROM team_images ti WHERE ti.blob_id = blobs.id) WHERE id IN (SELECT {column} FROM images WHERE owner_id = ? AND {column} IS NOT NULL)"
             );
             sqlx::query(&self.db.sql(&sql))
                 .bind(id)
@@ -502,7 +547,33 @@ impl Repo {
         filter: &UserFilter,
         page: PageRequest,
     ) -> Result<Page<UserSummary>> {
+        self.list_users_in_group(filter, page, None, false).await
+    }
+
+    pub async fn list_users_in_group(
+        &self,
+        filter: &UserFilter,
+        page: PageRequest,
+        group_id: Option<i64>,
+        near_quota: bool,
+    ) -> Result<Page<UserSummary>> {
         let mut filters = WhereBuilder::new();
+        // Filter before counting and pagination. Either limit can block an upload.
+        if near_quota {
+            filters = filters.and(
+                "((u.quota_bytes > 0 AND u.used_bytes >= u.quota_bytes * 0.9) OR EXISTS (\
+                 SELECT 1 FROM user_groups g WHERE g.id = u.group_id AND g.quota_cap > 0 \
+                 AND u.used_bytes >= g.quota_cap * 0.9))",
+                |args| args,
+            );
+        }
+        if let Some(id) = group_id {
+            filters = if id == 0 {
+                filters.and("u.group_id IS NULL", |args| args)
+            } else {
+                filters.and("u.group_id = ?", |args| args.int(id))
+            };
+        }
         if let Some(query) = filter
             .query
             .as_deref()
@@ -700,13 +771,13 @@ impl Repo {
 }
 
 /// 管理端列表共用的列清单与派生列。
-const USER_SUMMARY_SQL: &str = "SELECT u.id, u.uid, u.email, u.email_verified, u.role, u.status, u.quota_bytes, \
+const USER_SUMMARY_SQL: &str = "SELECT u.id, u.group_id, u.nickname, u.uid, u.email, u.email_verified, u.role, u.status, u.quota_bytes, \
         u.used_bytes, u.created_at, u.last_login_at, \
         (SELECT COUNT(*) FROM images i WHERE i.owner_id = u.id AND i.deleted_at IS NULL) AS image_count, \
         (SELECT COUNT(*) FROM rate_limit_policies r WHERE r.user_id = u.id) AS rate_custom \
    FROM users u";
 
-const USER_SUMMARY_SQL_WHERE: &str = "SELECT u.id, u.uid, u.email, u.email_verified, u.role, u.status, u.quota_bytes, \
+const USER_SUMMARY_SQL_WHERE: &str = "SELECT u.id, u.group_id, u.nickname, u.uid, u.email, u.email_verified, u.role, u.status, u.quota_bytes, \
         u.used_bytes, u.created_at, u.last_login_at, \
         (SELECT COUNT(*) FROM images i WHERE i.owner_id = u.id AND i.deleted_at IS NULL) AS image_count, \
         (SELECT COUNT(*) FROM rate_limit_policies r WHERE r.user_id = u.id) AS rate_custom \

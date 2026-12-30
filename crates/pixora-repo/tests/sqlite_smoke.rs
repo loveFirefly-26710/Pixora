@@ -162,6 +162,42 @@ async fn status_quota_and_login_bookkeeping() {
 }
 
 #[tokio::test]
+async fn capacity_alerts_apply_both_limits_before_pagination() {
+    let (repo, _dir) = sqlite_repo().await;
+    let pool = repo.db().pool();
+    sqlx::query("INSERT INTO user_groups (id, name, quota_cap) VALUES (7, 'limited', 500)")
+        .execute(pool)
+        .await
+        .unwrap();
+    for (uid, used, grouped) in [("1001", 899, false), ("1002", 900, false), ("1003", 450, true), ("1004", 449, true)] {
+        let mut user = sample_user(&format!("{uid}@example.com"), uid);
+        user.quota_bytes = 1000;
+        let created = repo.create_user(&user).await.unwrap();
+        repo.add_used_bytes(created.id, used).await.unwrap();
+        if grouped {
+            sqlx::query("UPDATE users SET group_id = 7 WHERE id = ?")
+                .bind(created.id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+    let filter = UserFilter::default();
+    let page = repo
+        .list_users_in_group(&filter, PageRequest::new(Some(2), Some(1), 20, 100), None, true)
+        .await
+        .unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items[0].uid, "1003");
+    let grouped = repo
+        .list_users_in_group(&filter, PageRequest::default(), Some(7), true)
+        .await
+        .unwrap();
+    assert_eq!(grouped.total, 1);
+    assert_eq!(grouped.items[0].uid, "1003");
+}
+
+#[tokio::test]
 async fn listing_and_filters() {
     let (repo, _dir) = sqlite_repo().await;
     for (index, (email, uid)) in [

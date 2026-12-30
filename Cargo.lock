@@ -1939,7 +1939,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pixora-core"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1959,6 +1959,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1969,7 +1970,7 @@ dependencies = [
 
 [[package]]
 name = "pixora-crypto"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1986,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "pixora-mail"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "chrono",
  "lettre",
@@ -1999,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "pixora-queue"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2020,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "pixora-repo"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2038,7 +2039,7 @@ dependencies = [
 
 [[package]]
 name = "pixora-server"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "axum",
@@ -2046,6 +2047,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures-util",
+ "hex",
  "http",
  "http-body-util",
  "ipnet",
@@ -2061,6 +2063,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "thiserror",
@@ -2074,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "pixora-storage"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

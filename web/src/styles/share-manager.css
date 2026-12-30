@@ -1,0 +1,76 @@
+/* Share list controls and in-site reminders */
+.share-alert{position:relative;display:grid;place-items:center;width:36px;height:36px;flex:none;border:1px solid var(--border);border-radius:50%;color:var(--primary);background:var(--primary-soft)}
+.share-alert svg{width:19px;height:19px}
+.share-alert small{position:absolute;right:-5px;top:-5px;line-height:17px;min-width:17px;padding:0 3px;text-align:center;border-radius:12px;color:#fff;background:#b74c52;font-size:11px}
+.share-more .fld{margin:10px 0 4px}
+.share-more{margin-bottom:10px}
+.share-options :is(input,select){width:100%;min-width:0}
+.px-shares .share-search{display:grid;grid-template-columns:minmax(160px,1fr) minmax(125px,190px) 152px auto;gap:12px;align-items:center}
+.px-shares .share-search select.f{width:100%;max-width:100%;min-width:0;text-overflow:ellipsis}
+.share-summary,.share-pager,.share-bulk{font-size:13px;color:var(--muted)}
+.share-bulk,.share-pager{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px}
+.share-bulk label{display:flex;gap:8px;align-items:center;cursor:pointer}
+.share-bulk b{color:var(--primary)}
+.share-bulk input,.share-pick{width:17px;height:17px;margin:0;flex:none;cursor:pointer}
+.share-pick:disabled{opacity:.35;cursor:default}
+.px-shares .px-table-wrap{margin-top:12px}
+.px-shares .px-records .is-selected{background:var(--primary-soft)}
+.share-pager{justify-content:flex-end;font-variant-numeric:tabular-nums}
+.share-pager select.f{width:auto;min-height:34px;padding:4px 10px}
+.share-confirm{max-height:38vh;list-style:none;overflow:auto;padding:0;margin:10px 0}
+.share-confirm li{padding:10px;border-bottom:1px solid var(--border);overflow-wrap:anywhere;font-size:14px}
+.share-confirm small,.share-deadline{display:block;color:var(--muted);margin-top:5px}
+.share-deadline,.px-share-mini .share-project{color:var(--primary)}
+.share-project{overflow-wrap:anywhere}
+.px-shares .px-records td:last-child{white-space:normal}
+.px-shares .px-share-tools{gap:5px 14px}
+.px-shares .px-share-tools>*{white-space:nowrap}
+.px-shares .px-share-mini{min-width:190px}
+.px-shares .px-share-mini b{font-weight:500}
+.px-shares .px-table-wrap[aria-busy=true]{opacity:.65}
+@media(min-width:851px){.px-shares .px-records :is(td,th){padding:16px 14px}.px-shares .px-records td:first-child{width:33%}}
+@media(max-width:850px){
+ .px-shares .share-search{grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:8px}
+ .px-shares .share-search input{grid-column:1/-1}
+ .px-shares .px-share-tools{gap:6px 14px}
+ .px-shares .px-share-tools>*{min-height:32px;display:inline-flex;align-items:center}
+ .share-pager,.share-bulk{gap:8px}
+ .share-pager{justify-content:space-between}
+ .share-pager .btn.sm,.share-bulk .btn.sm{padding:6px 9px}
+ .share-pager select.f{padding:4px;font-size:12px}
+ .share-pick,.share-bulk input{width:20px;height:20px}
+}
+@media(max-width:750px){
+ .px-nav .nav-actions:has(.share-alert:not([hidden])) .btn.px-about{font-size:0}
+ .px-nav .nav-actions:has(.share-alert:not([hidden])) .btn.px-about:after{content:"关于";font-size:12px}
+ .share-alert{width:30px;height:30px;margin-right:3px}
+ .share-alert svg{width:17px;height:17px}
+ .share-alert small{right:-4px;top:-4px;font-size:10px;line-height:15px;min-width:15px}
+}
+.px-shares .share-bulk:has(b:not(:empty)){
+  position:sticky;top:var(--nav-h);z-index:5;
+  background:var(--surface-solid);box-shadow:var(--shadow-soft);
+  border:1px solid var(--border);border-radius:12px;padding:9px 12px;
+}
+.px-shares .share-search{scroll-margin-top:var(--nav-offset)}
+.px-shares .px-share-mini img{background:var(--primary-soft)}
+:root[data-theme="dark"] .px-shares .px-records tr.is-selected{background:var(--primary-soft)}
+@media(max-width:600px){
+ .px-shares .px-share-tools{gap:4px 6px}
+ .px-shares .px-share-tools>*{justify-content:center;flex:1 0 28%;min-width:max-content;min-height:35px;border-radius:8px;background:var(--primary-soft)}
+ .px-shares .px-share-tools>.px-danger{background:color-mix(in srgb,var(--danger,#dc5867) 9%,transparent)}
+ .px-shares .px-records tr{gap:12px}
+ .px-shares .px-records td:nth-child(3){margin-left:auto}
+ .px-shares .share-deadline{display:inline-block;margin:0 0 0 9px}
+ .px-shares .share-bulk:has(b:not(:empty)){gap:7px 9px;padding:8px 10px}
+ .px-shares .share-bulk b:not(:empty){flex:1 0 52%;text-align:right}
+ .px-shares .share-bulk .btn{flex:auto}
+ .px-nav:has(.share-alert:not([hidden])) .invite-badge{padding:5px 6px!important;white-space:nowrap}
+ .px-nav:has(.share-alert:not([hidden])) .invite-badge span{display:none}
+ .px-nav:has(.share-alert:not([hidden])) .invite-badge:before{content:"✉";padding-right:2px}
+}
+@media(max-width:380px){
+ .app .navbar.px-nav:has(.share-alert:not([hidden])){gap:3px;padding-inline:7px}
+ .px-nav:has(.share-alert:not([hidden])) .nav-actions{gap:3px}
+ .px-nav:has(.share-alert:not([hidden])) .nav-actions a.btn{padding-inline:6px}
+}

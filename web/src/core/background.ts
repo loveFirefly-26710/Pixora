@@ -59,24 +59,40 @@ function settleReady(): void {
  */
 const MOBILE_QUERY = "(max-width: 1023px)";
 
+function isMobileViewport(): boolean {
+  return typeof window.matchMedia === "function" && window.matchMedia(MOBILE_QUERY).matches;
+}
+
+/** 当前主题。首绘前 index.html 已经把 data-theme 写在 <html> 上了。 */
+function isDarkTheme(): boolean {
+  return document.documentElement.dataset.theme !== "light";
+}
+
 /**
- * 当前设备该用哪一组背景。
+ * 当前设备、当前主题该用哪一组背景。
  *
- * 两端各用各的：手机端没配就是没有壁纸，不拿桌面端那组顶上。
- * 想两端一样就分别传，或者用「复制桌面端这组」。
+ * 四组各用各的，哪组没配就没有壁纸，页面停在纯色背景上。以前会从亮色组、
+ * 桌面组借图，管理员清空了某一组，前台还显示着别的图。
  */
-function pickBackgrounds(site: SiteInfo): { urls: string[]; mobile: boolean } {
-  const desktop = (site.backgrounds ?? []).filter(Boolean);
+function pickBackgrounds(site: SiteInfo): {
+  urls: string[];
+  mobile: boolean;
+  dark: boolean;
+} {
+  const light = (site.backgrounds ?? []).filter(Boolean);
   // 旧版的单图字段只在桌面端列表为空时兜底，属于历史数据迁移
-  if (desktop.length === 0 && site.background) desktop.push(site.background);
-  const mobileList = (site.backgrounds_mobile ?? []).filter(Boolean);
-  const isMobile =
-    typeof window.matchMedia === "function" && window.matchMedia(MOBILE_QUERY).matches;
-  return isMobile ? { urls: mobileList, mobile: true } : { urls: desktop, mobile: false };
+  if (light.length === 0 && site.background) light.push(site.background);
+  const mobile = isMobileViewport();
+  const dark = isDarkTheme();
+  const urls = dark
+    ? ((mobile ? site.backgrounds_mobile_dark : site.backgrounds_dark) ?? []).filter(Boolean)
+    : (mobile ? (site.backgrounds_mobile ?? []) : light).filter(Boolean);
+  return { urls, mobile, dark };
 }
 
 let lastSite: SiteInfo | null = null;
 let watchingViewport = false;
+let watchingTheme = false;
 
 /**
  * 视口跨过断点时重贴背景：手机横竖屏切换、桌面窗口被拉窄都会走到这里。
@@ -97,13 +113,33 @@ function watchViewport(): void {
   }
 }
 
+/**
+ * 主题切换时换壁纸：亮色和暗色可以各配一组，切过去要立刻跟上。
+ *
+ * 两组都为空时这里等于白跑一趟，applySiteBackground 会拿同一个 signature
+ * 比一下，没变就不重建背景层。
+ */
+function watchTheme(): void {
+  if (watchingTheme) return;
+  watchingTheme = true;
+  document.addEventListener("pixora:themechange", () => {
+    if (lastSite) applySiteBackground(lastSite);
+  });
+}
+
 export function applySiteBackground(site: SiteInfo): void {
   lastSite = site;
   watchViewport();
+  watchTheme();
   const root = document.documentElement;
   const picked = pickBackgrounds(site);
   const urls = picked.urls;
   const mode: BackgroundMode = site.background_mode ?? "single";
+
+  // 卡片不透明度：有壁纸时卡片、表格、侧栏都按它铺实底
+  const cardAlpha = Math.min(100, Math.max(0, site.card_opacity ?? 94));
+  root.style.setProperty("--card-alpha", `${cardAlpha}%`);
+
   // 随机图模式不需要预先上传背景：即使列表为空，也要让 /random 的图进来。
   if (urls.length === 0 && mode !== "random") {
     stop();
@@ -119,7 +155,9 @@ export function applySiteBackground(site: SiteInfo): void {
 
   // 登出、上传额度刷新都会重拉 /site。配置没变就别拆掉正在显示的背景层：
   // 拆了再建会让壁纸消失一瞬，还会平白重新下载同一个文件。
-  const signature = `${mode}|${intervalSeconds}|${picked.mobile ? "m" : "d"}|${urls.join("\n")}`;
+  const signature = `${mode}|${intervalSeconds}|${picked.mobile ? "m" : "d"}${
+    picked.dark ? "k" : "l"
+  }|${urls.join("\n")}`;
   if (current && current.signature === signature) return;
 
   stop();
@@ -140,7 +178,7 @@ export function applySiteBackground(site: SiteInfo): void {
   const run: BackgroundRun = { signature, layer, images, front: 0, timer: null };
   current = run;
 
-  void start(run, urls, mode, intervalSeconds * 1000, picked.mobile);
+  void start(run, urls, mode, intervalSeconds * 1000, picked.mobile, picked.dark);
 }
 
 async function start(
@@ -149,6 +187,7 @@ async function start(
   mode: BackgroundMode,
   interval: number,
   mobile: boolean,
+  dark: boolean,
 ): Promise<void> {
   if (mode === "single" || mode === "slideshow") {
     // 列表里可能混着已经失效的地址（换过存储、删过图都会留下旧 URL）。
@@ -178,8 +217,14 @@ async function start(
     if (initial !== null) cursor = initial;
     markInitial(run);
   }
-  random = await fetchRandom(urls, mobile);
+  random = await fetchRandom(urls, mobile, dark);
   if (current !== run) return;
+  // 这一组既没配图也没配来源：整层撤掉，页面回到纯色背景
+  if (random.length === 0 && urls.length === 0) {
+    stop();
+    document.body.classList.remove("has-site-bg");
+    return;
+  }
   if (random.length === 0) random = urls;
   if (!shown) {
     const initial = await showFirstAvailable(run, random);
@@ -197,7 +242,7 @@ async function start(
     if (document.visibilityState !== "visible" || current !== run) return;
     cursor = (cursor + 1) % random.length;
     if (cursor === 0) {
-      void fetchRandom(urls, mobile).then((next) => {
+      void fetchRandom(urls, mobile, dark).then((next) => {
         if (current === run && next.length > 0) random = next;
       });
     }
@@ -306,11 +351,15 @@ function display(run: BackgroundRun, url: string, timeoutMs = 15_000): Promise<b
  * 地址：自定义 API 由服务端代取，既不暴露地址，也不受对方 CORS 限制。
  * 返回值既可能是对象数组（本站图，带 url 字段），也可能是一串地址。
  */
-async function fetchRandom(fallback: string[], mobile: boolean): Promise<string[]> {
+async function fetchRandom(fallback: string[], mobile: boolean, dark: boolean): Promise<string[]> {
   try {
     const payload = await request<Array<RandomImage | string>>("/site/backgrounds/random", {
-      // 两端各有一套来源，服务端按 device 选
-      query: { count: 16, device: mobile ? "mobile" : "desktop" },
+      // 四组各有一套来源，服务端按 device + theme 选
+      query: {
+        count: 16,
+        device: mobile ? "mobile" : "desktop",
+        theme: dark ? "dark" : "light",
+      },
     });
     const list = Array.isArray(payload) ? payload : [payload];
     const urls = list

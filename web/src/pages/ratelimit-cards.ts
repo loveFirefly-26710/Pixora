@@ -1,3 +1,4 @@
+import {accountLabel as displayUser} from "../core/state";
 /**
  * 频率限制的几张卡片。
  *
@@ -571,7 +572,7 @@ function userRow(
     "tr",
     null,
     h("td", { "data-label": "UID" }, h("span.mono", { text: row.uid })),
-    h("td", { "data-label": "邮箱" }, row.email),
+    h("td", { "data-label": "邮箱" }, displayUser(row)),
     h(
       "td",
       { "data-label": "来源" },
@@ -703,7 +704,7 @@ function editOverride(
 
   const submit = h("button.btn.pri", { type: "button", text: "保存" });
   const handle = openModal({
-    title: `调整 u_${row.uid} 的额度`,
+    title: `调整 ${displayUser(row)} 的额度`,
     body: [
       h("div.tip", { text: row.email }),
       switchRow("不限该用户自己的额度", "只跳过这个账号的用户级限额；全站总闸仍生效，防止一个人吃穿所有人的总量", unlimited, (next) => {
@@ -827,7 +828,7 @@ async function resetOverride(
 ): Promise<void> {
   const ok = await confirmDialog({
     title: "恢复默认额度",
-    message: `u_${row.uid} 的自定义额度会被删除，之后跟着全局默认走；全局默认一改，他立刻跟着变。`,
+    message: `${displayUser(row)} 的自定义额度会被删除，之后跟着全局默认走；全局默认一改，他立刻跟着变。`,
     confirmText: "恢复默认",
   });
   if (!ok) return;
@@ -883,7 +884,7 @@ export async function openRateLogs(page: number, uid: string): Promise<void> {
           ["时间", "用户", "动作", "详情", "来源 IP"],
           result.items.map((row) => [
             txt(formatDateTime(row.created_at ?? null)),
-            txt(row.uid ? `u_${row.uid}` : (row.email ?? "—")),
+            txt(row.email ? displayUser({email:row.email}) : (row.uid ?? "—")),
             txt(row.action ?? "—"),
             txt(describeDetail(row)),
             h("span.mono", { text: row.ip ?? "—" }),

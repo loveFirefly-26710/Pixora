@@ -63,6 +63,111 @@ macro_rules! admin_guard {
 // ============================================================
 
 /// `GET /api/v1/admin/users` — 分页用户列表。
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Membership {
+    // Zero explicitly requests removing membership.
+    group_id: i64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+pub enum HookChange {
+    Subscribe {destination:String,topic:String,enabled:bool},
+    Retry {id:i64},
+}
+
+pub async fn hooks(
+    State(state): State<Arc<AppState>>, headers:HeaderMap, method:Method, peer:PeerAddr
+)->Response{
+    let (_,auth)=admin_guard!(state,headers,method,peer,"/admin/hooks");
+    if auth.via_token {return error_response(AppError::forbidden("请使用管理员会话"));}
+    finish(state.hooks_status().await)
+}
+
+pub async fn hooks_change(
+    State(state): State<Arc<AppState>>, headers:HeaderMap, method:Method, peer:PeerAddr,
+    Json(body):Json<HookChange>,
+)->Response{
+    let (_,auth)=admin_guard!(state,headers,method,peer,"/admin/hooks");
+    if auth.via_token {return error_response(AppError::forbidden("请使用管理员会话"));}
+    match body{
+        HookChange::Subscribe{destination,topic,enabled}=>finish(state.subscribe(auth.user.id,&destination,&topic,enabled).await),
+        HookChange::Retry{id}=>finish(state.retry_hook(auth.user.id,id).await),
+    }
+}
+
+pub async fn groups(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    method: Method,
+    peer: PeerAddr,
+) -> Response {
+    let (_, auth) = admin_guard!(state, headers, method, peer, "/admin/groups");
+    if auth.via_token {
+        return error_response(AppError::forbidden("请使用管理员登录会话管理用户组"));
+    }
+    finish(state.groups(None).await)
+}
+
+pub async fn group_new(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    method: Method,
+    peer: PeerAddr,
+    Json(body): Json<pixora_core::groups::Policy>,
+) -> Response {
+    let (_, auth) = admin_guard!(state, headers, method, peer, "/admin/groups");
+    if auth.via_token {
+        return error_response(AppError::forbidden("请使用管理员登录会话管理用户组"));
+    }
+    finish(state.save_group(auth.user.id, None, body).await)
+}
+
+pub async fn group_edit(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    method: Method,
+    peer: PeerAddr,
+    Path(id): Path<i64>,
+    Json(body): Json<pixora_core::groups::Policy>,
+) -> Response {
+    let (_, auth) = admin_guard!(state, headers, method, peer, "/admin/groups");
+    if auth.via_token {
+        return error_response(AppError::forbidden("请使用管理员登录会话管理用户组"));
+    }
+    finish(state.save_group(auth.user.id, Some(id), body).await)
+}
+
+pub async fn group_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    method: Method,
+    peer: PeerAddr,
+    Path(id): Path<i64>,
+) -> Response {
+    let (_, auth) = admin_guard!(state, headers, method, peer, "/admin/groups");
+    if auth.via_token {
+        return error_response(AppError::forbidden("请使用管理员登录会话管理用户组"));
+    }
+    finish(state.delete_group(auth.user.id, id).await)
+}
+
+pub async fn user_group(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    method: Method,
+    peer: PeerAddr,
+    Path(id): Path<i64>,
+    Json(body): Json<Membership>,
+) -> Response {
+    let (_, auth) = admin_guard!(state, headers, method, peer, "/admin/users/group");
+    if auth.via_token {
+        return error_response(AppError::forbidden("请使用管理员登录会话管理用户组"));
+    }
+    finish(state.assign_group(auth.user.id, id, (body.group_id != 0).then_some(body.group_id)).await)
+}
+
 pub async fn users_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -78,6 +183,8 @@ pub async fn users_list(
                 parse_str(&query, "query"),
                 parse_str(&query, "role"),
                 parse_str(&query, "status"),
+                parse_i64(&query, "group_id"),
+                parse_str(&query, "usage") == Some("near_quota"),
                 parse_i64(&query, "page"),
                 parse_i64(&query, "per_page"),
             )
@@ -178,7 +285,7 @@ fn normalize_background_entry(raw: &str) -> Option<String> {
         return Some(keys::BACKGROUND_ASSET_MARKER.to_string());
     }
     if let Some(rest) = raw.strip_prefix(keys::BACKGROUND_PUBLIC_PREFIX) {
-        let id = rest.split(|ch| ch == '?' || ch == '#').next().unwrap_or("");
+        let id = rest.split(['?', '#']).next().unwrap_or("");
         return is_asset_id(id).then(|| format!("asset:{id}"));
     }
     if raw.starts_with("https://") || raw.starts_with("http://") || raw.starts_with('/') {
@@ -193,14 +300,6 @@ fn is_asset_id(id: &str) -> bool {
         && id
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-}
-
-fn background_asset_key(entry: &str) -> Option<String> {
-    if entry == keys::BACKGROUND_ASSET_MARKER {
-        return Some(keys::BACKGROUND_ASSET_KEY.to_string());
-    }
-    let id = entry.strip_prefix("asset:")?;
-    is_asset_id(id).then(|| format!("{}{id}", keys::BACKGROUND_ASSET_PREFIX))
 }
 
 /// 背景条目规范化：只留认识的形态，去重，限长。
@@ -218,33 +317,47 @@ fn normalized_background_entries(raw_list: &[serde_json::Value]) -> Vec<String> 
     entries
 }
 
-/// 写一组背景条目，顺手清掉不再被引用的上传资产。
-///
-/// 桌面端和移动端各调一次，`old_entries` 要传对应那一组的旧值，
-/// 不然清手机端的时候会把桌面端正在用的图删掉。
+/// 管理员预览与手动清理，预览不删除，执行时逐项复核。
+pub async fn unused_assets(
+    State(state): State<Arc<AppState>>, headers: HeaderMap, method: Method, peer: PeerAddr,
+) -> Response {
+    use pixora_repo::repo::site_assets::{GRACE_DAYS, PREVIEW_LIMIT};
+    if let Err(resp) = super::console::admin(&state, &headers, &method, peer).await {
+        return resp;
+    }
+    finish::<serde_json::Value>(async {
+        let mut items = state.repo.unused_site_assets(keys::BACKGROUND_ASSET_PREFIX).await?;
+        let more = items.len() > PREVIEW_LIMIT;
+        items.truncate(PREVIEW_LIMIT);
+        Ok(serde_json::json!({"items":items, "more":more, "days":GRACE_DAYS}))
+    }.await)
+}
+
+pub async fn clean_assets(
+    State(state): State<Arc<AppState>>, headers: HeaderMap, method: Method, peer: PeerAddr,
+    Json(mut items): Json<Vec<pixora_repo::repo::site_assets::Candidate>>,
+) -> Response {
+    let (ctx, auth) = admin_guard!(state, headers, method, peer, "/admin/settings/unused-assets");
+    if auth.via_token {
+        return error_response(AppError::forbidden("请通过管理员账号操作"));
+    }
+    let removed = match state.repo.remove_site_assets(keys::BACKGROUND_ASSET_PREFIX, &mut items).await {
+        Ok(n) => n,
+        Err(pixora_repo::RepoError::Format(msg)) => return bad_request(&msg),
+        Err(e) => return error_response(e.into()),
+    };
+    let result = serde_json::json!({"removed":removed, "skipped":items.len() as u64 - removed});
+    state.audit_detail(actions::SETTINGS_CHANGE, Some(auth.user.id), "assets.cleanup", result.clone(), ctx.ip.as_deref()).await;
+    finish(Ok(result))
+}
+
 async fn write_background_entries(
     state: &Arc<AppState>,
     key: &str,
     raw_list: &[serde_json::Value],
-    old_entries: &[String],
 ) -> Result<(), Response> {
     let entries = normalized_background_entries(raw_list);
-    let new_assets: std::collections::HashSet<String> =
-        entries.iter().filter_map(|entry| background_asset_key(entry)).collect();
-    for entry in old_entries {
-        if let Some(asset_key) = background_asset_key(entry) {
-            if !new_assets.contains(&asset_key) {
-                if let Err(err) = state.repo.delete_asset(&asset_key).await {
-                    tracing::warn!(error = %err, key = asset_key, "删除旧背景图资产失败");
-                }
-            }
-        }
-    }
-    let encoded = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into());
-    if let Err(err) = state.settings.set(key, &encoded).await {
-        return Err(crate::http::error_response(err));
-    }
-    Ok(())
+    state.settings.save_site_assets(key, &entries).await.map_err(error_response)
 }
 
 /// `POST /api/v1/admin/users` — 管理端直接建号。
@@ -477,7 +590,29 @@ pub async fn user_delete(
     }
 }
 
-/// `GET /api/v1/admin/stats` — 后台首页的数字。
+pub async fn traffic(
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    method: Method,
+    peer: PeerAddr,
+) -> Response {
+    let (_rectx, _auth) = admin_guard!(state, headers, method, peer, "/admin/traffic");
+    let hours=match query.get("hours"){
+        None=>24,
+        Some(v)=>match v.parse::<i64>(){ Ok(n)=>n, Err(_)=>return bad_request("流量范围不正确") }
+    };
+    if query.get("dashboard").is_some_and(|v| v == "1") {
+        let result: pixora_core::Result<_> = async {
+            let traffic = state.traffic.history(state.repo.db(), hours).await?;
+            let series = state.repo.dashboard_history(hours / 24 + 2).await?;
+            Ok(serde_json::json!({ "traffic": traffic, "series": series }))
+        }.await;
+        return finish(result);
+    }
+    finish(state.traffic.history(state.repo.db(),hours).await)
+}
+
 pub async fn stats(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -780,6 +915,21 @@ pub async fn storage_prefix(
         Err(resp) => return resp,
     };
     let normalized = normalize_prefix(&raw);
+    let previous = match state.settings.site(state.config.base_url.as_deref()).await {
+        Ok(site) => site.upload_prefix,
+        Err(err) => return crate::http::error_response(err),
+    };
+    let mut history = match state.settings.raw("site.prefix_history").await {
+        Ok(v) => v.unwrap_or_default(),
+        Err(err) => return crate::http::error_response(err),
+    };
+    if normalized != previous && !history.split(',').any(|p| p == previous) {
+        if !history.is_empty() { history.push(','); }
+        history.push_str(&previous);
+        if let Err(err) = state.settings.set("site.prefix_history", &history).await {
+            return crate::http::error_response(err);
+        }
+    }
     if let Err(err) = state.settings.set(keys::UPLOAD_PREFIX, &normalized).await {
         return crate::http::error_response(err);
     }
@@ -790,7 +940,7 @@ pub async fn storage_prefix(
             actions::STORAGE_CHANGE,
             Some(actor),
             "upload_prefix",
-            serde_json::json!({ "from": raw, "to": normalized }),
+            serde_json::json!({ "from": previous, "to": normalized }),
             rectx.ip.as_deref(),
         )
         .await;
@@ -1345,7 +1495,7 @@ pub async fn ratelimit_get(
             .unwrap_or_default();
         users.push(serde_json::json!({
             "uid": row.user.uid,
-            "email": row.user.email,
+            "nickname":row.user.nickname,"email": row.user.email,
             "role": row.user.role,
             "status": row.user.status,
             "custom": row.policy.is_some(),
@@ -1369,7 +1519,7 @@ pub async fn ratelimit_get(
         }));
         realtime.push(serde_json::json!({
             "uid": row.user.uid,
-            "email": row.user.email,
+            "nickname":row.user.nickname,"email": row.user.email,
             "status": row.user.status,
             "api_minute": counters.api_minute,
             "api_minute_limit": effective.api_per_minute,
@@ -1774,7 +1924,18 @@ pub async fn account_logs(
 ) -> Response {
     let (_rectx, _auth) = admin_guard!(state, headers, method, peer, "/admin/logs");
 
+    let date = |name: &str| parse_i64(&query, name)
+        .and_then(|at| chrono::DateTime::<chrono::Utc>::from_timestamp(at, 0));
+    let (since, until) = (date("since"), date("until"));
+    if (query.contains_key("since") && since.is_none())
+        || (query.contains_key("until") && until.is_none())
+        || matches!((since, until), (Some(a), Some(b)) if a >= b)
+    {
+        return bad_request("请选择有效的起止日期");
+    }
     let filter = pixora_core::account_log::AccountLogFilter {
+        since,
+        until,
         action: parse_str(&query, "action").map(str::to_string),
         uid: parse_str(&query, "uid").map(str::to_string),
         query: parse_str(&query, "query").map(str::to_string),
@@ -2023,6 +2184,20 @@ pub async fn ip_policy_put(
 // 8.6 系统设置
 // ============================================================
 
+pub async fn avatar_album_preview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    method: Method,
+    peer: PeerAddr,
+    Path(id): Path<i64>,
+) -> Response {
+    let (_ctx, auth) = admin_guard!(state, headers, method, peer, "/admin/settings/avatars");
+    if auth.via_token {
+        return error_response(AppError::forbidden("请使用管理员会话"));
+    }
+    finish(super::public::avatar_album_urls(&state, id).await)
+}
+
 /// `GET /api/v1/admin/settings` — 分段返回，形状与 `PUT` 的入参一一对应。
 pub async fn settings_get(
     State(state): State<Arc<AppState>>,
@@ -2061,6 +2236,18 @@ pub async fn settings_get(
         Err(err) => return crate::http::error_response(err),
     };
     let background_urls_mobile = match state.settings.background_public_urls_mobile().await {
+        Ok(value) => value,
+        Err(err) => return crate::http::error_response(err),
+    };
+    let background_urls_dark = match state.settings.background_public_urls_dark().await {
+        Ok(value) => value,
+        Err(err) => return crate::http::error_response(err),
+    };
+    let background_urls_mobile_dark = match state
+        .settings
+        .background_public_urls_mobile_dark()
+        .await
+    {
         Ok(value) => value,
         Err(err) => return crate::http::error_response(err),
     };
@@ -2108,7 +2295,8 @@ pub async fn settings_get(
         "site": {
             "name": site.name,
             "base_url": site.base_url,
-            "plaza_public": site.plaza_public,
+            "site_mode": site.site_mode,
+        "plaza_public": site.plaza_public,
             "plaza_album_ids": site.plaza_album_ids,
             "plaza_collections": plaza_collections,
             "require_login_to_upload": site.require_login_to_upload,
@@ -2220,20 +2408,32 @@ pub async fn settings_get(
             "background": background,
             "backgrounds": background_urls,
             "backgrounds_mobile": background_urls_mobile,
+            // 暗色主题专用的一组；空数组表示沿用亮色那一组
+            "backgrounds_dark": background_urls_dark,
+            "backgrounds_mobile_dark": background_urls_mobile_dark,
             "background_opacity": appearance.opacity,
+            // 壁纸上卡片的不透明度（百分比）
+            "card_opacity": appearance.card_opacity,
             "background_blur": appearance.blur,
             "background_mode": appearance.mode,
             "background_interval": appearance.interval,
-            // 随机图来源：plaza / collection / custom
-            "background_random_source": appearance.random_source,
-            "background_random_collection": appearance.random_collection,
-            "background_random_api": appearance.random_api,
-            "background_random_albums": appearance.random_albums,
-            // 移动端单独的一套；来源为空表示没单独设过，跟桌面端一致
-            "background_random_source_mobile": appearance.random_source_mobile,
-            "background_random_collection_mobile": appearance.random_collection_mobile,
-            "background_random_albums_mobile": appearance.random_albums_mobile,
-            "background_random_api_mobile": appearance.random_api_mobile,
+            // 随机图来源：四组（亮/暗 × 桌面/移动），来源为空就是没设置
+            "background_random_source": appearance.random_light.source,
+            "background_random_collection": appearance.random_light.collection,
+            "background_random_api": appearance.random_light.api,
+            "background_random_albums": appearance.random_light.albums,
+            "background_random_source_mobile": appearance.random_light_mobile.source,
+            "background_random_collection_mobile": appearance.random_light_mobile.collection,
+            "background_random_albums_mobile": appearance.random_light_mobile.albums,
+            "background_random_api_mobile": appearance.random_light_mobile.api,
+            "background_random_source_dark": appearance.random_dark.source,
+            "background_random_collection_dark": appearance.random_dark.collection,
+            "background_random_albums_dark": appearance.random_dark.albums,
+            "background_random_api_dark": appearance.random_dark.api,
+            "background_random_source_mobile_dark": appearance.random_dark_mobile.source,
+            "background_random_collection_mobile_dark": appearance.random_dark_mobile.collection,
+            "background_random_albums_mobile_dark": appearance.random_dark_mobile.albums,
+            "background_random_api_mobile_dark": appearance.random_dark_mobile.api,
             "default_avatar": default_avatar,
             // 头像合集（已解析成可访问地址）与「用某个公开相册当头像池」
             "default_avatars": default_avatars,
@@ -2244,6 +2444,7 @@ pub async fn settings_get(
             "name": row.name,
             "slug": row.slug,
             "owner_uid": row.owner_uid,
+            "owner_nickname": row.owner_nickname,
             "owner_email": row.owner_email,
             "image_count": row.image_count,
         })).collect::<Vec<_>>(),
@@ -2281,6 +2482,29 @@ pub async fn settings_put(
 
     let mut touched: Vec<String> = Vec::new();
 
+    if let Some(appearance) = body.get("appearance") {
+        if auth.via_token && ["default_avatars", "default_avatar", "default_avatar_album"].iter().any(|key| appearance.get(*key).is_some()) {
+            return error_response(AppError::forbidden("请使用管理员会话管理默认头像"));
+        }
+        if let Some(value) = appearance.get("default_avatars") {
+            let Some(items) = value.as_array() else { return bad_request("请提交头像列表") };
+            if items.len() > 60 || normalized_background_entries(items).len() != items.len() {
+                return bad_request("头像合集最多 60 张，请移除重复或无效的图片");
+            }
+        }
+        if appearance.get("default_avatar_album").is_some() {
+            match field_opt_i64(appearance, "default_avatar_album") {
+                Some(0) => (),
+                Some(id) if id > 0 => match super::public::avatar_album_urls(&state, id).await {
+                    Ok(urls) if !urls.is_empty() => (),
+                    Ok(_) => return bad_request("请选择至少有一张可用公开图片的公开相册"),
+                    Err(err) => return crate::http::error_response(err),
+                },
+                _ => return bad_request("请选择有效的相册"),
+            }
+        }
+    }
+
     // 格式白名单有专门的端点：在这里静默忽略会让人以为「改过了」
     if body
         .get("upload")
@@ -2291,6 +2515,11 @@ pub async fn settings_put(
     }
 
     if let Some(site) = body.get("site").and_then(|value| value.as_object()) {
+        if let Some(raw) = site.get("email_domains") {
+            if raw.as_str().and_then(pixora_core::settings::RegisterDomains::checked).is_none() {
+                return bad_request("白名单最多 100 个域名，请填写如 qq.com 的完整域名，不能使用通配符或邮箱地址");
+            }
+        }
         let site = serde_json::Value::Object(site.clone());
         // 这个值要在下面单独处理：注册开关一动，就得联动自动关闭的覆盖标记
         let register_enabled_value = field_opt_bool(&site, "register_enabled");
@@ -2379,7 +2608,12 @@ pub async fn settings_put(
                 return bad_request("公告结束时间必须晚于开始时间");
             }
         }
+        let mode = field_opt_str(&site, "site_mode");
+        if mode.as_deref().is_some_and(|m| !matches!(m, "personal" | "public" | "gallery")) {
+            return bad_request("未知的站点模式");
+        }
         let writes: [(&str, Option<String>); 18] = [
+            (keys::SITE_MODE, mode),
             (keys::SITE_NAME, field_opt_str(&site, "name")),
             (keys::SITE_BASE_URL, field_opt_str(&site, "base_url")),
             (
@@ -2388,10 +2622,6 @@ pub async fn settings_put(
             ),
             (keys::PLAZA_ALBUM_IDS, plaza_album_ids),
             (keys::PLAZA_COLLECTIONS, plaza_collections),
-            (
-                keys::UPLOAD_REQUIRE_LOGIN,
-                field_opt_bool(&site, "require_login_to_upload").map(|value| value.to_string()),
-            ),
             (
                 keys::REGISTER_ENABLED,
                 field_opt_bool(&site, "register_enabled").map(|value| value.to_string()),
@@ -2927,17 +3157,10 @@ pub async fn settings_put(
                 .and_then(|value| value.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let old_entries = state
-                .settings
-                .appearance()
-                .await
-                .map(|value| value.backgrounds)
-                .unwrap_or_default();
             if let Err(resp) = write_background_entries(
                 &state,
                 keys::APPEARANCE_BACKGROUNDS,
                 &raw_list,
-                &old_entries,
             )
             .await
             {
@@ -2999,6 +3222,22 @@ pub async fn settings_put(
             touched.push(keys::APPEARANCE_BACKGROUND.to_string());
         }
 
+        // 卡片在壁纸上的不透明度：百分比，越大越不透、文字越好读
+        if let Some(value) = field_opt_i64(&appearance, "card_opacity") {
+            let value = value.clamp(
+                settings_defaults::CARD_OPACITY_MIN,
+                settings_defaults::CARD_OPACITY_MAX,
+            );
+            if let Err(err) = state
+                .settings
+                .set(keys::APPEARANCE_CARD_OPACITY, &value.to_string())
+                .await
+            {
+                return crate::http::error_response(err);
+            }
+            touched.push(keys::APPEARANCE_CARD_OPACITY.to_string());
+        }
+
         // 移动端背景：单独一组，空数组就是「跟桌面端一样」。
         // 与桌面端共用同一套上传资产清理逻辑，两边不会互相删图。
         if super::field_present(&appearance, "backgrounds_mobile") {
@@ -3007,17 +3246,10 @@ pub async fn settings_put(
                 .and_then(|value| value.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let old_entries = state
-                .settings
-                .appearance()
-                .await
-                .map(|value| value.backgrounds_mobile)
-                .unwrap_or_default();
             if let Err(resp) = write_background_entries(
                 &state,
                 keys::APPEARANCE_BACKGROUNDS_MOBILE,
                 &raw_list,
-                &old_entries,
             )
             .await
             {
@@ -3026,144 +3258,120 @@ pub async fn settings_put(
             touched.push(keys::APPEARANCE_BACKGROUNDS_MOBILE.to_string());
         }
 
-        // 随机图来源：plaza / collection / custom
-        if let Some(value) = field_opt_str(&appearance, "background_random_source") {
-            let source = match value.trim().to_ascii_lowercase().as_str() {
-                "collection" => "collection",
-                "custom" => "custom",
-                _ => "plaza",
-            };
-            if let Err(err) = state
-                .settings
-                .set(keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE, source)
-                .await
-            {
-                return crate::http::error_response(err);
+        // 暗色主题的两组：结构与亮色组一模一样，留空就是沿用亮色那一组
+        for (field, key) in [
+            ("backgrounds_dark", keys::APPEARANCE_BACKGROUNDS_DARK),
+            ("backgrounds_mobile_dark", keys::APPEARANCE_BACKGROUNDS_MOBILE_DARK),
+        ] {
+            if !super::field_present(&appearance, field) {
+                continue;
             }
-            touched.push(keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE.to_string());
-        }
-        if let Some(value) = field_opt_str(&appearance, "background_random_collection") {
-            if let Err(err) = state
-                .settings
-                .set(
-                    keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION,
-                    value.trim(),
-                )
-                .await
-            {
-                return crate::http::error_response(err);
-            }
-            touched.push(keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION.to_string());
-        }
-        // 移动端那一套，跟桌面端各存各的
-        if super::field_present(&appearance, "background_random_source_mobile") {
-            let raw = field_opt_str(&appearance, "background_random_source_mobile")
-                .unwrap_or_default();
-            let source = match raw.trim().to_ascii_lowercase().as_str() {
-                "collection" => "collection",
-                "custom" => "custom",
-                _ => "plaza",
-            };
-            if let Err(err) = state
-                .settings
-                .set(keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE_MOBILE, source)
-                .await
-            {
-                return crate::http::error_response(err);
-            }
-            touched.push(keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE_MOBILE.to_string());
-        }
-        if let Some(value) = field_opt_str(&appearance, "background_random_collection_mobile") {
-            if let Err(err) = state
-                .settings
-                .set(
-                    keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION_MOBILE,
-                    value.trim(),
-                )
-                .await
-            {
-                return crate::http::error_response(err);
-            }
-            touched.push(keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION_MOBILE.to_string());
-        }
-        if super::field_present(&appearance, "background_random_albums_mobile") {
-            let ids: Vec<i64> = appearance
-                .get("background_random_albums_mobile")
+            let raw_list = appearance
+                .get(field)
                 .and_then(|value| value.as_array())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_i64())
-                        .filter(|id| *id > 0)
-                        .take(200)
-                        .collect()
-                })
+                .cloned()
                 .unwrap_or_default();
-            let encoded = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
-            if let Err(err) = state
-                .settings
-                .set(keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS_MOBILE, &encoded)
-                .await
-            {
-                return crate::http::error_response(err);
+            if let Err(resp) = write_background_entries(&state, key, &raw_list).await {
+                return resp;
             }
-            touched.push(keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS_MOBILE.to_string());
-        }
-        if super::field_present(&appearance, "background_random_api_mobile") {
-            let value = field_opt_str(&appearance, "background_random_api_mobile").unwrap_or_default();
-            let value = value.trim();
-            if !value.is_empty() && !(value.starts_with("http://") || value.starts_with("https://")) {
-                return bad_request("移动端自定义随机图 API 必须以 http(s):// 开头");
-            }
-            if let Err(err) = state
-                .settings
-                .set(keys::APPEARANCE_BACKGROUND_RANDOM_API_MOBILE, value)
-                .await
-            {
-                return crate::http::error_response(err);
-            }
-            touched.push(keys::APPEARANCE_BACKGROUND_RANDOM_API_MOBILE.to_string());
+            touched.push(key.to_string());
         }
 
-        // 手选的公开相册：与命名集合二选一，存成 JSON 数组
-        if super::field_present(&appearance, "background_random_albums") {
-            let ids: Vec<i64> = appearance
-                .get("background_random_albums")
-                .and_then(|value| value.as_array())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_i64())
-                        .filter(|id| *id > 0)
-                        .take(200)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let encoded = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
-            if let Err(err) = state
-                .settings
-                .set(keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS, &encoded)
-                .await
-            {
-                return crate::http::error_response(err);
+        // 随机图来源：四组（亮/暗 × 桌面/移动），字段名后缀区分。
+        // 空字符串是合法值，意思是「这一组不设置」，前台就停在纯色背景上。
+        for (suffix, source_key, collection_key, albums_key, api_key, label) in [
+            (
+                "",
+                keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE,
+                keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION,
+                keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS,
+                keys::APPEARANCE_BACKGROUND_RANDOM_API,
+                "桌面端",
+            ),
+            (
+                "_mobile",
+                keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE_MOBILE,
+                keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION_MOBILE,
+                keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS_MOBILE,
+                keys::APPEARANCE_BACKGROUND_RANDOM_API_MOBILE,
+                "移动端",
+            ),
+            (
+                "_dark",
+                keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE_DARK,
+                keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION_DARK,
+                keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS_DARK,
+                keys::APPEARANCE_BACKGROUND_RANDOM_API_DARK,
+                "桌面端暗色",
+            ),
+            (
+                "_mobile_dark",
+                keys::APPEARANCE_BACKGROUND_RANDOM_SOURCE_MOBILE_DARK,
+                keys::APPEARANCE_BACKGROUND_RANDOM_COLLECTION_MOBILE_DARK,
+                keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS_MOBILE_DARK,
+                keys::APPEARANCE_BACKGROUND_RANDOM_API_MOBILE_DARK,
+                "移动端暗色",
+            ),
+        ] {
+            let source_field = format!("background_random_source{suffix}");
+            if super::field_present(&appearance, &source_field) {
+                let raw = field_opt_str(&appearance, &source_field).unwrap_or_default();
+                let source = match raw.trim().to_ascii_lowercase().as_str() {
+                    "plaza" => "plaza",
+                    "collection" => "collection",
+                    "custom" => "custom",
+                    _ => "",
+                };
+                if let Err(err) = state.settings.set(source_key, source).await {
+                    return crate::http::error_response(err);
+                }
+                touched.push(source_key.to_string());
             }
-            touched.push(keys::APPEARANCE_BACKGROUND_RANDOM_ALBUMS.to_string());
-        }
-        if super::field_present(&appearance, "background_random_api") {
-            let value = field_opt_str(&appearance, "background_random_api").unwrap_or_default();
-            let value = value.trim();
-            // 只接受 http(s)：这条地址会被服务端代取，别的协议没有意义也不安全
-            if !value.is_empty() && !(value.starts_with("http://") || value.starts_with("https://")) {
-                return bad_request("自定义随机图 API 必须以 http(s):// 开头");
+
+            let collection_field = format!("background_random_collection{suffix}");
+            if let Some(value) = field_opt_str(&appearance, &collection_field) {
+                if let Err(err) = state.settings.set(collection_key, value.trim()).await {
+                    return crate::http::error_response(err);
+                }
+                touched.push(collection_key.to_string());
             }
-            if let Err(err) = state
-                .settings
-                .set(keys::APPEARANCE_BACKGROUND_RANDOM_API, value)
-                .await
-            {
-                return crate::http::error_response(err);
+
+            let albums_field = format!("background_random_albums{suffix}");
+            if super::field_present(&appearance, &albums_field) {
+                let ids: Vec<i64> = appearance
+                    .get(&albums_field)
+                    .and_then(|value| value.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_i64())
+                            .filter(|id| *id > 0)
+                            .take(200)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let encoded = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
+                if let Err(err) = state.settings.set(albums_key, &encoded).await {
+                    return crate::http::error_response(err);
+                }
+                touched.push(albums_key.to_string());
             }
-            touched.push(keys::APPEARANCE_BACKGROUND_RANDOM_API.to_string());
+
+            let api_field = format!("background_random_api{suffix}");
+            if super::field_present(&appearance, &api_field) {
+                let value = field_opt_str(&appearance, &api_field).unwrap_or_default();
+                let value = value.trim();
+                // 只接受 http(s)：这条地址会被服务端代取，别的协议没有意义也不安全
+                if !value.is_empty()
+                    && !(value.starts_with("http://") || value.starts_with("https://"))
+                {
+                    return bad_request(format!("{label}的自定义随机图 API 必须以 http(s):// 开头"));
+                }
+                if let Err(err) = state.settings.set(api_key, value).await {
+                    return crate::http::error_response(err);
+                }
+                touched.push(api_key.to_string());
+            }
         }
 
         // 头像合集：与背景图同一套条目格式，复用同一套资产清理
@@ -3173,16 +3381,10 @@ pub async fn settings_put(
                 .and_then(|value| value.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let old_entries = state
-                .settings
-                .default_avatar_entries()
-                .await
-                .unwrap_or_default();
             if let Err(resp) = write_background_entries(
                 &state,
                 keys::SITE_DEFAULT_AVATARS,
                 &raw_list,
-                &old_entries,
             )
             .await
             {
@@ -3353,7 +3555,7 @@ pub async fn mail_test(
     if let Err(err) = state.ensure_deliverable(&to).await {
         return crate::http::error_response(AppError::bad_request(format!(
             "测试收件地址不可用：{}",
-            err.message()
+            err.client_message()
         )));
     }
     let Some(mailer) = state.mailer() else {
@@ -3400,7 +3602,7 @@ pub async fn mail_test(
         }
         // 发不出去基本是配置问题：回 400 而不是 500，并把用的配置带上
         Err(err) => crate::http::error_response(AppError::bad_request(format!(
-            "测试发信失败：{err}。本次用的配置：{used}"
+            "测试发信失败。{}请检查发信服务器、端口和加密方式。", err.safe_message()
         ))),
     }
 }
@@ -3847,6 +4049,9 @@ pub async fn user_impersonate(
         "/admin/users/{id}/impersonate"
     );
 
+    if auth.via_token || crate::http::impersonator_cookie(&headers).is_some() {
+        return crate::http::error_response(AppError::forbidden("请使用管理员本人的网页登录会话切换账号"));
+    }
     // 必须能拿到管理员自己的会话令牌：用 API Token 调这个接口就没法切回来
     let Some(admin_token) = crate::http::session_cookie(&headers) else {
         return crate::http::error_response(AppError::bad_request(
@@ -3917,7 +4122,13 @@ pub async fn impersonate_stop(
         Err(err) => return crate::http::error_response(err),
     };
 
-    let csrf = cookie_value(&headers, CSRF_COOKIE).unwrap_or_default();
+    if auth.via_token {
+        return crate::http::error_response(AppError::forbidden("请使用当前网页登录会话切回管理员"));
+    }
+    let csrf = match pixora_crypto::token::new_csrf_token() {
+        Ok(value) => value,
+        Err(err) => return crate::http::error_response(AppError::from(err)),
+    };
     let cookies = crate::http::merge_cookies(
         crate::http::session_cookies(&state, &admin_token, &csrf, false).await,
         crate::http::clear_impersonator_cookie(&state),
@@ -3937,6 +4148,13 @@ pub async fn impersonate_stop(
         Ok(payload) => payload,
         Err(err) => return crate::http::error_response(err),
     };
+    if let Some(token) = crate::http::session_cookie(&headers) {
+        if token != admin_token {
+            if let Err(err) = state.logout(&token, &rectx.device()).await {
+                return crate::http::error_response(err);
+            }
+        }
+    }
     crate::http::with_cookies(finish::<serde_json::Value>(Ok(payload)), cookies)
 }
 
@@ -4451,4 +4669,34 @@ pub async fn admin_identity_unbind(
         }))),
         Err(err) => error_response(err),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageArt {
+    slot: String,
+    url: Option<String>,
+}
+
+pub async fn set_art(
+    State(state): State<Arc<AppState>>, headers: HeaderMap, method: Method, peer: PeerAddr,
+    Json(body): Json<PageArt>,
+) -> Response {
+    let (ctx, auth) = admin_guard!(state, headers, method, peer, "/admin/settings/art");
+    if auth.via_token || !pixora_core::settings::Settings::ART_SLOTS.contains(&body.slot.as_str()) {
+        return bad_request("请选择有效的页面背景");
+    }
+    let mut entries = Vec::new();
+    if let Some(url) = body.url {
+        let Some(entry) = normalize_background_entry(&url).filter(|s| s.starts_with("asset:")) else {
+            return bad_request("请先上传图片");
+        };
+        entries.push(entry);
+    }
+    let key = format!("appearance.art.{}", body.slot);
+    if let Err(e) = state.settings.save_site_assets(&key, &entries).await {
+        return error_response(e);
+    }
+    state.audit_detail(actions::SETTINGS_CHANGE, Some(auth.user.id), "settings", serde_json::json!({"keys":[key]}), ctx.ip.as_deref()).await;
+    finish(Ok(serde_json::json!({"ok":true})))
 }

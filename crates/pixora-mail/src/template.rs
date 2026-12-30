@@ -153,6 +153,8 @@ pub fn url_encode(value: &str) -> String {
 /// 内置模板（主题, 正文）。库里没有同名行时使用。
 pub fn builtin(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
+        "feedback" => Some(("Pixora · 收到站点反馈", "来自 {{sender}}\n分类 {{kind}}\n\n{{message}}")),
+        "team_closed" => Some(("Pixora · 团队已解散", "团队「{{team}}」已解散，原团队图库和访问权限已关闭。个人图库不受影响。")),
         names::VERIFY_CODE => Some((
             "【Pixora】邮箱验证码",
             "你好，\n\n\

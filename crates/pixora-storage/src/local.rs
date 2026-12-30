@@ -440,7 +440,7 @@ mod tests {
             // 目录收尾：清空了就该把空目录删掉（删相册/删到没图时走这里）
             driver
                 .remove_view_dir(
-                    &crate::cas::view_rel_path("1001", "旅行", "", "").trim_end_matches('/'),
+                    crate::cas::view_rel_path("1001", "旅行", "", "").trim_end_matches('/'),
                 )
                 .await
                 .unwrap();

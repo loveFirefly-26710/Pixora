@@ -826,8 +826,10 @@ textarea.f::placeholder {
    没有它偶尔会算出「差 0.5px 放不下」而少排一列。 */
 .igrid {
   --plaza-cols: 3;
-  --plaza-gap: 10px;
-  gap: var(--plaza-gap);
+  --plaza-gap: 8px;
+  /* 只留列间距。行距由 masonry 用「多跨几行」补出来，见下 */
+  column-gap: var(--plaza-gap);
+  row-gap: 0;
   grid-template-columns: repeat(
     auto-fill,
     minmax(
@@ -835,20 +837,20 @@ textarea.f::placeholder {
       1fr
     )
   );
-  /* 行高切成 8px 的小格：每张图按自己的高度跨若干行（见 ui/masonry.ts），
-     这样短图的下面不再留一块空白。 */
-  grid-auto-rows: 8px;
+  /* 行高切成 1px：每张图按自己的高度跨若干行（见 ui/masonry.ts），
+     跨度能精确到像素，卡片下面不会再挂一截空白。
+     dense 是必须的：瀑布流里前一张很高时，后面的卡片要能回填旁边的空档，
+     否则那一列会空出一大块。 */
+  grid-auto-rows: 1px;
+  grid-auto-flow: row dense;
 }
 
-/* 卡片纵向排：图片区吸收跨行取整多出来的几像素，而不是在卡片内部留缝 */
+/* 卡片纵向排：格子比卡片高时让卡片贴顶，多出来的高度就是行距 */
 .tile-cell,
 .igrid > .tile {
   display: flex;
   flex-direction: column;
-}
-
-.igrid .tile .ph {
-  flex: 1;
+  align-self: start;
 }
 
 .tile {
@@ -2800,7 +2802,7 @@ tr.pick {
   padding: 8px 12px;
   border: 1px solid var(--border2);
   border-radius: 14px;
-  /* 不透明底：下面滑过的卡片不能从按钮里透出来 */
+  /* 配了壁纸时底色由 --card-alpha 接管（见 theme.css），没配就是实底 */
   background: var(--surface-solid);
   box-shadow: var(--shadow-soft);
 }
@@ -3021,9 +3023,10 @@ tr.pick {
 }
 
 .bg-group-note {
+  margin: -4px 0 10px;
   color: var(--faint);
   font-size: 11.5px;
-  min-width: 0;
+  line-height: 1.6;
 }
 
 .bg-count {
@@ -3479,4 +3482,49 @@ tr.pick {
   flex-direction: column;
   gap: 10px;
   padding-top: 4px;
+}
+
+/* 亮色 / 暗色两套壁纸，编辑时按主题切换显示 */
+.bg-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+/* 暗色那一组给一条更深的边，跟亮色组区分开 */
+.bg-group.is-dark {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
+/* 相册选图弹窗的翻页条 */
+.bg-pick-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+/* 上传队列的翻页条：预览格与明细表共用 */
+.qpager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding-top: 8px;
+}
+
+.qpager-info {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+/* 骨架屏的占位网格：不进瀑布流（那些格子靠 masonry 撑高度，
+   骨架块是固定 150px，混进去会叠在一起） */
+.skelgrid {
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 8px;
 }

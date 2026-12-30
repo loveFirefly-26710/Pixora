@@ -8,8 +8,8 @@
 //!   - **删会话**：`DELETE /me/sessions` 有两种语义，靠 `keep_current=true` 区分
 //!     「吊销其它设备」与「全部下线」。
 //!   - **二次验证**：`setup` 会先把密钥写进库（但保持未启用），所以 `enable` /
-//!      `disable` **必须重新读一遍用户行**——鉴权时加载的那份 `auth.user` 里还没有
-//!      `totp_secret`，直接拿它去校验会永远报「请先生成密钥」。
+//!     `disable` **必须重新读一遍用户行**——鉴权时加载的那份 `auth.user` 里还没有
+//!     `totp_secret`，直接拿它去校验会永远报「请先生成密钥」。
 
 use std::sync::Arc;
 
@@ -33,10 +33,6 @@ use super::{
     pref_key_login_alert, pref_key_new_device_guard, require_user, require_user_allow_pending,
     user_view, PeerAddr,
 };
-
-/// 令牌权限范围的白名单。写死在这里而不是从库里读：它是契约的一部分，
-/// 出现契约外的范围说明要么是前端传错，要么是有人在探接口。
-const ALLOWED_SCOPES: [&str; 4] = ["upload", "read", "write", "admin"];
 
 /// `GET /api/v1/me`。
 ///
@@ -93,6 +89,10 @@ pub async fn me_patch(
     }
 
     let mut changed = false;
+    if let Some(value)=body.get("nickname"){
+        if let Err(err)=super::console::set_name(&state,auth.user.id,value.as_str().unwrap_or("")).await{return crate::http::error_response(err)}
+        changed=true;
+    }
     if let Some(value) = field_opt_bool(&body, "login_alert") {
         if let Err(err) = state
             .settings
@@ -151,7 +151,7 @@ pub async fn me_patch(
     }
 
     if !changed {
-        return bad_request("没有可修改的字段（login_alert / new_device_guard / avatar）");
+        return bad_request("没有可修改的账号信息，请检查昵称、头像或登录安全设置");
     }
 
     // 重新读一遍用户行：偏好在 `settings` 表里，而 `user_view` 要的是最新状态
@@ -710,23 +710,21 @@ pub async fn tokens_create(
         return resp;
     }
 
+    if let Err(err) = state.check_token_access(auth.user.id).await {
+        return crate::http::error_response(err);
+    }
     let name = field_opt_str(&body, "name").unwrap_or_else(|| "未命名令牌".to_string());
     if name.chars().count() > 64 {
         return bad_request("令牌名称不能超过 64 个字");
     }
 
     // 范围缺省给最小可用的一组：能读能上传，但不能写（改/删要显式申请）。
-    // `[]` 也按缺省处理：鉴权层把空 scopes 当成「会话级全权」，
-    // 若这里原样存空数组，用户以为收窄了权限，实际拿到的是一把全权限令牌。
-    let mut scopes = match super::field_string_list(&body, "scopes") {
-        Some(list) if !list.is_empty() => list,
-        _ => vec!["upload".to_string(), "read".to_string()],
+    if auth.via_token{return bad_request("请登录后创建图库令牌")}
+    let mut scopes=match super::field_string_list(&body,"scopes"){
+        Some(list) if !list.is_empty()&&list.iter().all(|v|super::v2::SCOPES.contains(&v.as_str()))=>list,
+        _=>return bad_request("请选择有效的图库权限"),
     };
-    for scope in &scopes {
-        if !ALLOWED_SCOPES.contains(&scope.as_str()) {
-            return bad_request(format!("未知的权限范围：{scope}"));
-        }
-    }
+    if scopes.iter().any(|v|v=="v2:admin")&&!auth.user.is_admin(){return crate::http::error_response(pixora_core::AppError::forbidden("仅管理员可以授权全站管理"))}
     scopes.sort();
     scopes.dedup();
 
@@ -735,7 +733,7 @@ pub async fn tokens_create(
     // 那等于把用户以为收窄了的令牌变成永久的，方向正好反了。
     let expires_at = match field_opt_i64(&body, "expires_in_days") {
         None => None,
-        Some(days) if days >= 1 && days <= MAX_TOKEN_DAYS => {
+        Some(days) if (1..=MAX_TOKEN_DAYS).contains(&days) => {
             Some(pixora_repo::model::now() + chrono::Duration::days(days))
         }
         Some(days) => {

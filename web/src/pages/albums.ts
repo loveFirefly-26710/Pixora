@@ -1,3 +1,14 @@
+
+import {accountLabel as displayOwner} from "../core/state";
+import {editImageInfo} from "../ui/image-info";
+import {editPicture} from "./tools";
+import {previewSource} from "../ui/preview";
+import {copyToTeam} from "./teams";
+import {scheduleDialog} from "./scheduled";
+import {albumTree} from "../core/album-tree";
+import {shareImages} from "./sharing";
+import {favoriteButton,setFavorites} from "./workspace";
+import { linkDialog } from "../core/links";
 /**
  * 我的相册。
  *
@@ -10,7 +21,7 @@
  */
 
 import { ApiError, request, requestPage } from "../core/api";
-import { copyText, debounce, h, mount } from "../core/dom";
+import { debounce, h, mount } from "../core/dom";
 import {
   formatBytes,
   formatDateTime,
@@ -24,7 +35,7 @@ import { confirmDanger, openModal, promptDialog } from "../core/modal";
 import { navigate, type PageContext } from "../core/router";
 import { getState, isAdmin, setViewingUid } from "../core/state";
 import { loadViewPreference, saveViewPreference } from "../core/store";
-import { toastError, toastOk, toastWithCode } from "../core/toast";
+import { toastError, toastOk } from "../core/toast";
 import type { AdminUserRow, AlbumList, ImageItem } from "../core/types";
 import { applyMasonry } from "../ui/masonry";
 import { userViewBanner } from "../ui/shell";
@@ -125,9 +136,9 @@ export async function render(ctx: PageContext): Promise<void> {
       fontSize: "12.5px",
     },
   });
-  const selbar = h("div.selbar");
+
   const body = h("div.albums-body", null, toolbarHost, listHost, pagerHost);
-  root.append(headHost, h("div.albums-split", null, sideHost, body), selbar);
+  root.append(headHost, h("div.albums-split", null, sideHost, body));
 
   // 无限滚动的哨兵：它进入视口就取下一页（提前 600px 预取，滑到底不用等）
   const sentinel = h("div", { style: { height: "1px" } });
@@ -159,8 +170,8 @@ export async function render(ctx: PageContext): Promise<void> {
   headHost.append(
     viewHead(
       "Library / Collection",
-      "我的相册",
-      "每张图都在自己的轨道上。点击图片打开预览；勾选后可批量打标签、移动、复制直链或删除。",
+      viewingUid?"用户相册":"相册",
+      "按相册浏览。勾选图片可批量添加标签、移动或修改可见性。",
     ),
   );
 
@@ -222,48 +233,28 @@ export async function render(ctx: PageContext): Promise<void> {
     allMatchingBtn,
   );
 
-  // ---------- 批量操作条：宽屏完整版，窄屏紧凑版 + 底部固定条 ----------
-
-  const wideCount = h("span");
+  // Keep the most-used controls together. Album-wide and loaded-only selections have different scopes.
+  const wideCount = h("span.selection-count", { role: "status" });
   const wideBatch = h(
     "div.toolbar.sel.sel-wide",
-    null,
+    { role: "group", "aria-label": "批量管理图片", class: viewingUid ? "viewing-other" : "" },
     wideCount,
+    h("button.btn.sm.gho", { type: "button", text: "全选已加载", title:"仅选择当前列表已加载的图片", on: { click: () => selectPage() } }),
+    h("button.btn.sm.gho", { type: "button", text: "取消选择", title:"取消选择（Esc）", on: { click: () => cancelSelection() } }),
+    h("span.spacer"),
+    viewingUid ? null : h("button.btn.sm",{text:"收藏",on:{click:()=>void batchStar(true)}}),
+    viewingUid ? null : h("button.btn.sm",{text:"取消收藏",on:{click:()=>void batchStar(false)}}),
+    h("button.btn.sm.action-links", { type: "button", text: "获取链接", title:"选择直链、Markdown 或其他格式", on: { click: () => void batchCopy() } }),
+    viewingUid ? null : h("button.btn.sm",{text:"分享",title:"创建可设期限和提取码的分享链接",on:{click:()=>void batchShare()}}),
     h("button.btn.sm", { type: "button", text: "打标签", on: { click: () => void batchTag() } }),
     h("button.btn.sm", { type: "button", text: "可见性", on: { click: () => void batchVisibility() } }),
-    h("button.btn.sm", { type: "button", text: "移动到相册", on: { click: () => void batchMove() } }),
-    h("button.btn.sm", { type: "button", text: "复制直链", on: { click: () => void batchCopy() } }),
+    h("button.btn.sm", { type: "button", text: "移到相册", on: { click: () => void batchMove() } }),
+    viewingUid ? null : h("button.btn.sm",{text:"加入团队",on:{click:()=>void batchTeam()}}),
+    viewingUid ? null : h("button.btn.sm.action-later",{text:"定时回收",on:{click:()=>void batchSchedule()}}),
     h("button.btn.sm.dgr", { type: "button", text: "删除", on: { click: () => void batchDelete() } }),
-    h("span.spacer"),
-    h("button.btn.sm.gho", { type: "button", text: "全选已加载", on: { click: () => selectPage() } }),
-    h("button.btn.sm.gho", { type: "button", text: "取消选择", on: { click: () => cancelSelection() } }),
   );
 
-  const narrowCount = h("span", { style: { fontWeight: "600", color: "var(--primary)" } });
-  const narrowBatch = h(
-    "div.toolbar.sel.sel-narrow",
-    null,
-    narrowCount,
-    h("span.spacer"),
-    h("button.chip", { type: "button", text: "全选已加载", on: { click: () => selectPage() } }),
-    h("button.chip", { type: "button", text: "取消", on: { click: () => cancelSelection() } }),
-  );
-
-  const selbarActions: Array<[string, string, () => void]> = [
-    ["打标签", "", () => void batchTag()],
-    ["可见性", "", () => void batchVisibility()],
-    ["移动", "", () => void batchMove()],
-    ["复制直链", "", () => void batchCopy()],
-    ["删除", "dgr", () => void batchDelete()],
-  ];
-  mount(
-    selbar,
-    ...selbarActions.map(([label, tone, action]) =>
-      h("button.btn", { type: "button", class: tone, text: label, on: { click: action } }),
-    ),
-  );
-
-  toolbarHost.append(normalToolbar, wideBatch, narrowBatch);
+  toolbarHost.append(normalToolbar, wideBatch);
 
   // ---------- 键盘：Esc 关浮层或取消选择 ----------
 
@@ -273,7 +264,7 @@ export async function render(ctx: PageContext): Promise<void> {
       return;
     }
     if (event.key !== "Escape") return;
-    if (document.querySelector(".lb")) return; // 浮层自己处理 Esc
+    if (document.querySelector(".lb,.modal,dialog[open]")) return; // 浮层自己处理 Esc
     if (state.selected.size > 0) cancelSelection();
   };
   document.addEventListener("keydown", onKeyDown);
@@ -482,7 +473,13 @@ export async function render(ctx: PageContext): Promise<void> {
       sideHost,
       h("div.par", { text: "我的相册" }),
       link(null, data.all.name || "全部图片", data.all.image_count),
-      ...data.albums.map((album) => link(album.id, album.name, album.image_count)),
+      ...albumTree(data.albums).map(({album,depth,path}) => {
+        const row = link(album.id, album.name, album.image_count);
+        row.title = path;
+        row.style.paddingInlineStart = (10 + depth*12)+"px";
+        if (depth && row.firstElementChild) row.firstElementChild.textContent="↳";
+        return row;
+      }),
       // 用户视图下不提供「新建相册」：POST /albums 没有 uid 参数，
       // 点了会建到管理员自己账号下。图片的批量管理仍然照常可用。
       viewingUid
@@ -586,8 +583,7 @@ export async function render(ctx: PageContext): Promise<void> {
   function renderGrid(): void {
     const grid = h("div.grid.igrid");
     state.items.forEach((item, index) => {
-      grid.append(
-        imageTile(item, {
+      const cell=imageTile(item, {
           selected: state.selected.has(item.id),
           // 勾选框常驻：选图不用先点「选择」进模式
           checkbox: true,
@@ -596,8 +592,8 @@ export async function render(ctx: PageContext): Promise<void> {
           showViews: false,
           onOpen: () => openLightbox(state.offset + index),
           onSelect: (target, event) => handleTileSelect(target, event),
-        }),
-      );
+        });
+      grid.append(cell);
     });
     mount(listHost, grid);
     applyMasonry(grid);
@@ -668,11 +664,6 @@ export async function render(ctx: PageContext): Promise<void> {
         h(
           "td",
           { "data-label": "操作" },
-          h(
-            "button.btn.sm",
-            { type: "button", text: "复制", on: { click: (event) => void copyLink(item, event as MouseEvent) } },
-          ),
-          " ",
           h("button.btn.sm", {
             type: "button",
             text: "预览",
@@ -758,13 +749,6 @@ export async function render(ctx: PageContext): Promise<void> {
     syncSelectionUI();
   }
 
-  /**
-   * Shift 范围选择。
-   *
-   * 网格：先按列数把下标折成行；同一行内取连续区间，跨行则整行整段选中——
-   * 原型里的说法是「中间四行整段选中」，跨行时按整行取才符合「整段」。
-   * 列表：行就是项，直接取连续区间。
-   */
   function selectRange(targetId: number): void {
     state.allMatching = false;
     const anchorId = state.anchor;
@@ -778,20 +762,7 @@ export async function render(ctx: PageContext): Promise<void> {
     const start = Math.min(from, to);
     const end = Math.max(from, to);
 
-    if (state.view === "list") {
-      for (let index = start; index <= end; index += 1) state.selected.add(state.items[index]!.id);
-      syncSelectionUI();
-      return;
-    }
-
-    const grid = listHost.querySelector<HTMLElement>(".igrid");
-    const columns = grid ? countColumns(grid) : 1;
-    const isSameRow = Math.floor(start / columns) === Math.floor(end / columns);
-    const firstIndex = isSameRow ? start : Math.floor(start / columns) * columns;
-    const lastIndex = isSameRow ? end : Math.floor(end / columns) * columns + columns - 1;
-    for (let index = firstIndex; index <= Math.min(lastIndex, state.items.length - 1); index += 1) {
-      state.selected.add(state.items[index]!.id);
-    }
+    for(let i=start;i<=end;i++)state.selected.add(state.items[i].id);
     syncSelectionUI();
   }
 
@@ -800,12 +771,6 @@ export async function render(ctx: PageContext): Promise<void> {
     else toggleSelect(item.id, { anchor: true });
   }
 
-  /** 从 computed style 里数网格列数：布局随断点变，只有浏览器知道现在是几列。 */
-  function countColumns(element: HTMLElement): number {
-    const template = window.getComputedStyle(element).gridTemplateColumns;
-    const tracks = template.split(" ").filter((track) => track && track !== "none");
-    return tracks.length > 0 ? tracks.length : 1;
-  }
 
   /** 触屏长按进入多选：pointerdown 起计时，移动超过 10px 或抬手即取消。 */
   function attachLongPress(container: HTMLElement, selector: string): void {
@@ -890,16 +855,14 @@ export async function render(ctx: PageContext): Promise<void> {
 
     normalToolbar.style.display = has ? "none" : "";
     wideBatch.classList.toggle("on", has);
-    narrowBatch.classList.toggle("on", has);
-    selbar.classList.toggle("on", has && isNarrow());
     const prefix = state.allMatching ? "已选全部 " : "已选 ";
     wideCount.replaceChildren(
       document.createTextNode(prefix),
       h("b", { text: String(count) }),
       document.createTextNode(" 张"),
     );
-    narrowCount.textContent = `${prefix}${count} 张`;
     if (allMatchingBtn) {
+      allMatchingBtn.disabled = !state.total;
       allMatchingBtn.textContent = state.allMatching ? "取消全选" : `全选 ${state.total} 张`;
     }
   }
@@ -1037,7 +1000,7 @@ export async function render(ctx: PageContext): Promise<void> {
     const selectEl = h(
       "select.f",
       null,
-      ...albums.map((album) => h("option", { value: String(album.id), text: album.name })),
+      ...albumTree(albums).map(({album,path}) => h("option", { value: String(album.id), text: path })),
     );
     // 默认相册排在最前（服务端保证它存在），选它＝回到默认相册
     const fallback = albums.find((album) => album.slug === "default") ?? albums[0];
@@ -1103,12 +1066,47 @@ export async function render(ctx: PageContext): Promise<void> {
     });
   }
 
+  async function batchSchedule(){
+    if(viewingUid||selectedCount()>100)return toastError(new Error("每次可设置 1–100 张自己的图片"));
+    try{scheduleDialog((await selectedImages()).map(item=>item.id))}catch(err){toastError(err)}
+  }
+
+  async function batchTeam(){
+    if(viewingUid || selectedCount()>100)return toastError(new Error("每次可加入 1–100 张自己的图片"));
+    try{await copyToTeam((await selectedImages()).map(i=>i.id))}catch(e){toastError(e)}
+  }
+  async function batchShare() {
+    if(viewingUid || selectedCount()>100)return toastError(new Error("只能分享本人图库中的 1–100 张图片"));
+    try{shareImages((await selectedImages()).map(i=>i.id))}catch(e){toastError(e)}
+  }
+
+  async function batchStar(selected:boolean){
+    if(viewingUid)return;
+    try{
+      const items = await selectedImages();
+      await setFavorites(items,selected);
+      const ids = new Set(items.map(item=>item.id));
+      for (const item of state.items) if(ids.has(item.id))item.favorite=selected;
+    }catch(e){toastError(e)}
+  }
   async function batchCopy(): Promise<void> {
-    const urls = state.items.filter((item) => state.selected.has(item.id)).map((item) => item.url);
-    if (urls.length === 0) return;
-    const ok = await copyText(urls.join("\n"));
-    if (ok) toastWithCode(`✓ 已复制 ${urls.length} 条直链`, urls[0] ?? "");
-    else toastError(new Error("复制失败，请检查浏览器剪贴板权限"));
+    try { linkDialog(await selectedImages()); } catch (err) { toastError(err); }
+  }
+
+  async function selectedImages(): Promise<ImageItem[]> {
+    if (!state.allMatching) return state.items.filter(i => state.selected.has(i.id));
+    const expected = state.total;
+    const query = { uid: viewingUid ?? undefined, album_id: state.albumId ?? undefined,
+      q: state.q || undefined, sort: state.sort, seed: state.seed, per_page: 100 };
+    const items = new Map<number, ImageItem>();
+    for (let page=1; items.size<expected; page++) {
+      const result = await requestPage<ImageItem>("/images", {query:{...query,page}});
+      const before=items.size;
+      for (const item of result.items) items.set(item.id,item);
+      if(result.meta.total!==expected || items.size===before || page>result.meta.total_pages)
+        throw new Error("图库已变化，请刷新后重新选择");
+    }
+    return [...items.values()];
   }
 
   async function batchDelete(): Promise<void> {
@@ -1157,12 +1155,6 @@ export async function render(ctx: PageContext): Promise<void> {
     } catch (err) {
       toastError(err);
     }
-  }
-
-  async function copyLink(item: ImageItem, event: MouseEvent): Promise<void> {
-    event.stopPropagation();
-    const ok = await copyText(item.url);
-    if (ok) toastWithCode("✓ 已复制直链", item.url);
   }
 
   async function deleteOne(item: ImageItem, event: MouseEvent): Promise<void> {
@@ -1225,6 +1217,8 @@ export async function render(ctx: PageContext): Promise<void> {
     const prevBtn = h("button.lb-nav", { type: "button", text: "‹", "aria-label": "上一张" });
     const nextBtn = h("button.lb-nav", { type: "button", text: "›", "aria-label": "下一张" });
     const stage = h("div.lb-stage", null, prevBtn, img, nextBtn);
+    const loadPreview=previewSource(stage,img);
+    const returnTo=document.activeElement;
     const side = h("div.lb-side");
     const actions = h("div.lb-actions");
     const thumbs = h("div.lb-thumbs");
@@ -1277,7 +1271,7 @@ export async function render(ctx: PageContext): Promise<void> {
       const absolute = state.offset + current;
       titleEl.textContent = titleOf(target);
       countEl.textContent = `${formatNumber(absolute + 1)} / ${formatNumber(state.total)}`;
-      img.src = target.url;
+      loadPreview(target.url);
       img.alt = titleOf(target);
       resetZoom();
       renderSide(target);
@@ -1294,74 +1288,7 @@ export async function render(ctx: PageContext): Promise<void> {
     }
 
     function copyDirectLink(item: ImageItem): void {
-      void copyText(item.url).then((ok) => {
-        if (ok) toastWithCode("✓ 已复制直链", item.url);
-      });
-    }
-
-    /** 单张图片的后期编辑：标题、标签、公开/私有。 */
-    function editImageInfo(item: ImageItem): void {
-      const titleInput = h("input.f", {
-        value: item.title ?? "",
-        placeholder: "留空则显示原始文件名",
-        maxlength: "255",
-      });
-      const tagsInput = h("input.f", {
-        value: item.tags.join(", "),
-        placeholder: "风景,旅行",
-      });
-      const visibilitySelect = h(
-        "select.f",
-        null,
-        h("option", { value: "private", text: "私有（仅本人与管理员可见）" }),
-        h("option", { value: "public", text: "公开（会出现在广场，直链可匿名访问）" }),
-      );
-      visibilitySelect.value = item.visibility;
-
-      const handle = openModal({
-        title: "编辑图片信息",
-        body: [
-          field("标题", titleInput),
-          field("标签", tagsInput, "逗号分隔；留空表示清空标签。"),
-          field("可见性", visibilitySelect),
-        ],
-        footer: [
-          h("button.btn", { type: "button", text: "取消", on: { click: () => handle.close() } }),
-          h("button.btn.pri", {
-            type: "button",
-            text: "保存",
-            on: {
-              click: async () => {
-                const title = titleInput.value.trim();
-                const tags = tagsInput.value
-                  .split(/[,，\s]+/)
-                  .map((tag) => tag.trim())
-                  .filter(Boolean);
-                const visibility = visibilitySelect.value === "public" ? "public" : "private";
-                try {
-                  await request(`/images/${item.id}`, {
-                    method: "PATCH",
-                    json: { title: title || null, tags, visibility },
-                  });
-                  item.title = title || null;
-                  item.tags = tags;
-                  item.visibility = visibility;
-                  dirty = true;
-                  titleEl.textContent = titleOf(item);
-                  img.alt = titleOf(item);
-                  renderSide(item);
-                  renderActions(item);
-                  renderThumbs();
-                  handle.close();
-                  toastOk("已更新图片信息");
-                } catch (err) {
-                  toastError(err);
-                }
-              },
-            },
-          }),
-        ],
-      });
+      linkDialog([item]);
     }
 
     function renderSide(item: ImageItem): void {
@@ -1394,9 +1321,13 @@ export async function render(ctx: PageContext): Promise<void> {
           h("button.btn.sm.pri", {
             type: "button",
             style: { flex: "1" },
-            text: "复制直链",
+            text: "获取链接",
             on: { click: () => copyDirectLink(item) },
           }),
+          viewingUid?null:favoriteButton(item),
+        viewingUid?null:h("button.btn.sm",{text:"定时回收",on:{click:()=>scheduleDialog([item.id])}}),
+          viewingUid?null:h("button.btn.sm",{text:"图片工具",on:{click:()=>{close();void editPicture(item)}}}),
+        viewingUid||getState().user?.group?.allow_share===false?null:h("button.btn.sm",{text:"分享",on:{click:()=>shareImages([item.id])}}),
           h("a.btn.sm", {
             href: downloadUrl(item),
             download: "",
@@ -1408,7 +1339,7 @@ export async function render(ctx: PageContext): Promise<void> {
           type: "button",
           style: { marginTop: "8px", width: "100%" },
           text: "编辑标题、标签与可见性",
-          on: { click: () => editImageInfo(item) },
+          on: { click: () => editImageInfo(item,()=>{dirty=true;show()}) },
         }),
       );
     }
@@ -1419,14 +1350,18 @@ export async function render(ctx: PageContext): Promise<void> {
         actions,
         h("button.btn.sm.pri", {
           type: "button",
-          text: "复制直链",
+          text: "获取链接",
           on: { click: () => copyDirectLink(item) },
         }),
+        viewingUid?null:favoriteButton(item),
+        viewingUid?null:h("button.btn.sm",{text:"定时回收",on:{click:()=>scheduleDialog([item.id])}}),
+        viewingUid?null:h("button.btn.sm",{text:"图片工具",on:{click:()=>{close();void editPicture(item)}}}),
+        viewingUid||getState().user?.group?.allow_share===false?null:h("button.btn.sm",{text:"分享",on:{click:()=>shareImages([item.id])}}),
         h("a.btn.sm", { href: downloadUrl(item), download: "", text: "下载" }),
         h("button.btn.sm", {
           type: "button",
           text: "编辑",
-          on: { click: () => editImageInfo(item) },
+          on: { click: () => editImageInfo(item,()=>{dirty=true;show()}) },
         }),
         h("button.btn.sm", {
           type: "button",
@@ -1468,7 +1403,9 @@ export async function render(ctx: PageContext): Promise<void> {
 
     function close(): void {
       document.removeEventListener("keydown", onKey);
+      window.removeEventListener("hashchange",close);
       overlay.remove();
+      if(returnTo instanceof HTMLElement)returnTo.focus({preventScroll:true});
       document.body.style.overflow = "";
       state.lightboxOpen = false;
       // 编辑过标题/标签/可见性就把列表刷回当前页，别让背后的卡片继续显示旧信息。
@@ -1614,7 +1551,12 @@ export async function render(ctx: PageContext): Promise<void> {
 
     // 窄屏默认收起信息卡，靠底部「信息」按钮展开，避免挤占看图空间
     side.hidden = isNarrow();
+    window.addEventListener("hashchange",close,{once:true});
+    overlay.setAttribute("role","dialog");
+    overlay.setAttribute("aria-modal","true");
+    overlay.setAttribute("aria-label","图库预览");
     document.body.append(overlay);
+    closeBtn.focus({preventScroll:true});
     document.body.style.overflow = "hidden";
     show();
   }
@@ -1645,10 +1587,10 @@ function buildViewBanner(uid: string, onExit: () => void): HTMLElement {
   );
   const label = banner.querySelector("b");
   if (!label) return banner;
-  void requestPage<AdminUserRow>("/admin/users", { query: { query: uid, per_page: 1 } })
+  void requestPage<AdminUserRow>("/admin/users", { query: { query: uid, per_page: 20 } })
     .then((page) => {
-      const row = page.items.find((entry) => entry.uid === uid) ?? page.items[0];
-      if (row?.email) label.textContent = `正在查看用户 u_${uid}（${row.email}）的空间`;
+      const row = page.items.find((entry) => entry.uid === uid);
+      if (row?.email) label.textContent = `正在查看用户 ${displayOwner(row)}的空间`;
     })
     .catch(() => {
       /* 邮箱拿不到就保留 uid */

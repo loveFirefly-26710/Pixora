@@ -13,10 +13,14 @@ impl Repo {
     /// 重新生成：先清掉旧码，再写一批新的。哈希由调用方算好。
     pub async fn replace_recovery_codes(&self, user_id: i64, hashes: &[String]) -> Result<()> {
         let mut tx = self.db().pool().begin().await?;
-        sqlx::query(&self.db().sql("DELETE FROM recovery_codes WHERE user_id = ?"))
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            &self
+                .db()
+                .sql("DELETE FROM recovery_codes WHERE user_id = ?"),
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
 
         let created_at = now_ts();
         for hash in hashes {
@@ -45,33 +49,26 @@ impl Repo {
             )
             .await?;
         rows.iter()
-            .map(|row| {
-                Ok((
-                    get_i64(row, "id")?,
-                    get_str(row, "code_hash")?,
-                ))
-            })
+            .map(|row| Ok((get_i64(row, "id")?, get_str(row, "code_hash")?)))
             .collect()
     }
 
     /// 标记为已使用。带上 `used_at IS NULL` 条件，并发下只会成功一次。
     pub async fn consume_recovery_code(&self, id: i64) -> Result<u64> {
-        Ok(self
-            .db()
+        self.db()
             .execute(
                 "UPDATE recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL",
                 Args::new().text(now_ts()).int(id),
             )
-            .await?)
+            .await
     }
 
     pub async fn count_unused_recovery_codes(&self, user_id: i64) -> Result<i64> {
-        Ok(self
-            .db()
+        self.db()
             .count(
                 "SELECT COUNT(*) AS total FROM recovery_codes WHERE user_id = ? AND used_at IS NULL",
                 Args::new().int(user_id),
             )
-            .await?)
+            .await
     }
 }

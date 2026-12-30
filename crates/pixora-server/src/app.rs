@@ -33,14 +33,18 @@ use crate::direct;
 
 /// 上传请求体的上限。单文件上限在设置里（默认 20MiB），这里留出 multipart
 /// 头部与缩略图的空间；再大的请求连业务逻辑都进不去。
-const MAX_UPLOAD_BODY: usize = 1024 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_BODY: usize = 1024 * 1024 * 1024;
 
 pub fn build(state: Arc<AppState>) -> Router {
-    let api = api_routes();
+    let api = api_routes().layer(SetResponseHeaderLayer::if_not_present(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    ));
 
     let router = Router::new()
         .route("/healthz", get(crate::routes::public::healthz))
         .nest("/api/v1", api)
+        .nest("/api/v2", crate::routes::v2::router(state.clone()))
         .fallback(fallback)
         // 中间件由外到内：限体积 → 限时 → 追踪 → 压缩
         .layer(RequestBodyLimitLayer::new(MAX_UPLOAD_BODY))
@@ -49,9 +53,15 @@ pub fn build(state: Arc<AppState>) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(120),
         ))
-        .layer(TraceLayer::new_for_http())
+        // 只记录路由模板，避免把分享凭据、重置令牌和查询内容写进日志。
+        .layer(TraceLayer::new_for_http().make_span_with(|req: &axum::extract::Request| {
+            let route = req.extensions().get::<axum::extract::MatchedPath>()
+                .map(|path| path.as_str()).unwrap_or("fallback");
+            tracing::debug_span!("http", method = %req.method(), route)
+        }))
         .layer(CompressionLayer::new())
-        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY))
+        // JSON 使用 2 MiB 上限，只有流式 multipart 入口显式放宽。
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(state.clone());
 
     // 全站 IP 规则放在业务层之外：被拉黑的人不该还能浏览广场、拉直链。
@@ -84,7 +94,7 @@ pub fn build(state: Arc<AppState>) -> Router {
         .layer(SetResponseHeaderLayer::if_not_present(
             HeaderName::from_static("content-security-policy"),
             // 同一个源要允许：扫码登录的 OAuth 回调是嵌在自己页面里的 iframe。
-            HeaderValue::from_static("frame-ancestors 'self'"),
+            HeaderValue::from_static("frame-ancestors 'self'; base-uri 'none'; object-src 'none'"),
         ))
 }
 
@@ -110,6 +120,36 @@ fn api_routes() -> Router<Arc<AppState>> {
             "/announcements/{version}/read",
             post(r::public::announcement_read),
         )
+        .route("/smart-albums", get(r::sharing::smart).post(r::sharing::smart_save).delete(r::sharing::smart))
+        .route("/reports",get(r::reports::mine).post(r::reports::submit))
+        .route("/admin/reports",get(r::reports::inbox))
+        .route("/admin/reports/{id}",post(r::reports::review))
+        .route("/account/close",post(r::console::close_account))
+        .route("/feedback",post(r::console::feedback))
+        .route("/admin/jobs/maintenance",get(r::jobs::maintenance).post(r::jobs::save_maintenance))
+        .route("/admin/jobs/thumbs/run",post(r::jobs::run_thumbs))
+        .route("/admin/vault",get(r::vault::list).post(r::vault::action))
+        .route("/admin/vault/{id}/download",get(r::vault::download))
+        .route("/admin/vault/import/{token}/{offset}/{last}",post(r::vault::upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)))
+        .route("/admin/recent",get(r::jobs::recent))
+        .route("/admin/preferences",get(r::console::config).post(r::console::configure))
+        .route("/team-access",get(r::teams::access).post(r::teams::access_change))
+        .route("/teams", get(r::teams::list).post(r::teams::create))
+        .route("/teams/{team}", get(r::teams::detail).post(r::teams::change))
+        .route("/teams/{team}/images/{blob}", get(r::teams::content))
+        .route("/shares", get(r::share_management::list).post(r::sharing::create))
+        .route("/shares/projects",get(r::share_management::projects))
+        .route("/shares/reminders",get(r::share_management::reminders))
+        .route("/shares/batch",post(r::share_management::batch))
+        .route("/shares/{code}/settings",post(r::share_management::settings))
+        .route("/shares/{code}", delete(r::sharing::revoke))
+        .route("/shared", get(r::sharing::open).head(r::sharing::inspect))
+        .route("/shared/{id}", get(r::sharing::content))
+        .route("/favorites", get(r::sharing::favorites).post(r::sharing::batch_favorite))
+        .route("/shares/{code}/pin", post(r::sharing::change_pin))
+        .route("/shares/{code}/reveal", post(r::sharing::reveal_pin))
+        .route("/shares/{code}/renew",post(r::sharing::renew))
+        .route("/favorites/{id}", put(r::sharing::favorite).delete(r::sharing::favorite))
         .route("/plaza", get(r::public::plaza))
         .route("/random", get(r::public::random_image))
         .route("/music/playlist", get(r::music::playlist))
@@ -197,6 +237,8 @@ fn api_routes() -> Router<Arc<AppState>> {
             "/albums/{id}",
             patch(r::catalog::album_update).delete(r::catalog::album_delete),
         )
+        .route("/albums/{id}/parent", patch(r::catalog::album_parent))
+        .route("/images/recycling", get(r::catalog::recycling).patch(r::catalog::schedule))
         .route("/images", get(r::catalog::images_list))
         .route("/images/{id}/view", post(r::catalog::image_view))
         .route(
@@ -224,10 +266,12 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/fs/tree", get(r::catalog::fs_tree))
         // ---------- 上传 ----------
         .route("/blobs/exists", post(r::upload::blobs_exists))
-        .route("/upload", post(r::upload::upload))
-        .route("/upload/batch", post(r::upload::upload_batch))
+        .route("/upload", post(r::upload::upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)))
+        .route("/upload/batch", post(r::upload::upload_batch).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)))
         .route("/queue/{job_id}", get(r::upload::queue_status))
         // ---------- 管理后台 ----------
+        .route("/admin/backup", get(r::vault::status))
+        .route("/admin/traffic", get(r::admin::traffic))
         .route("/admin/stats", get(r::admin::stats))
         .route(
             "/admin/users",
@@ -239,6 +283,10 @@ fn api_routes() -> Router<Arc<AppState>> {
                 .patch(r::admin::user_update)
                 .delete(r::admin::user_delete),
         )
+        .route("/admin/hooks", get(r::admin::hooks).post(r::admin::hooks_change))
+        .route("/admin/groups", get(r::admin::groups).post(r::admin::group_new))
+        .route("/admin/groups/{id}", axum::routing::put(r::admin::group_edit).delete(r::admin::group_delete))
+        .route("/admin/users/{id}/group", axum::routing::put(r::admin::user_group))
         .route("/admin/users/{id}/quota", post(r::admin::user_quota))
         .route("/admin/users/{id}/status", post(r::admin::user_status))
         // ---------- 会话记录（cookie） ----------
@@ -320,14 +368,20 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/admin/impersonate/stop", post(r::admin::impersonate_stop))
         .route(
             "/admin/settings/background",
-            post(r::admin::background_upload),
+            post(r::admin::background_upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)),
+        )
+        .route(
+            "/admin/settings/avatars/{id}",
+            get(r::admin::avatar_album_preview),
         )
         .route(
             "/admin/settings/backgrounds",
-            post(r::admin::backgrounds_upload),
+            post(r::admin::backgrounds_upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)),
         )
         // 站点默认头像：没设过头像的账号（含新注册的）都用它
-        .route("/admin/settings/avatar", post(r::admin::avatar_upload))
+        .route("/admin/settings/art",post(r::admin::set_art))
+        .route("/admin/settings/unused-assets", get(r::admin::unused_assets).post(r::admin::clean_assets))
+        .route("/admin/settings/avatar", post(r::admin::avatar_upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY)))
         .route("/admin/settings/mail/test", post(r::admin::mail_test))
         // OAuth 出网自检：固定端点，管理员点一下就知道服务器能不能连上 Google / GitHub
         .route(
@@ -420,7 +474,7 @@ mod tests {
         assert!(!looks_like_direct_file("a3f9c1b8.webp"));
         assert!(!looks_like_direct_file(&format!("{}z.webp", &hash[..63])));
         assert!(!looks_like_direct_file("index.html"));
-        assert!(!looks_like_direct_file(&format!("{hash}")));
+        assert!(!looks_like_direct_file(hash));
     }
 
     #[test]

@@ -151,8 +151,11 @@ impl Repo {
                 args = args.int(*id);
             }
         }
+        // created_at 用 MIN 取一个代表值：标签按名字聚合，PostgreSQL 不允许
+        // 选出没进 GROUP BY 的列，SQLite/MySQL 只是碰巧放过。标签云也不显示
+        // 这个时间，取哪一行都无所谓。
         let sql = format!(
-            "SELECT 0 AS id, 0 AS owner_id, t.name AS name, t.created_at AS created_at, \
+            "SELECT 0 AS id, 0 AS owner_id, t.name AS name, MIN(t.created_at) AS created_at, \
                     COUNT(DISTINCT it.image_id) AS usage \
                FROM tags t \
                JOIN image_tags it ON it.tag_id = t.id \

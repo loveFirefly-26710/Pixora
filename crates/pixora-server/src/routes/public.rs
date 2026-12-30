@@ -24,7 +24,27 @@ use crate::http::{
     Authenticated,
 };
 
-use super::{bad_request, field_i64, PeerAddr};
+use super::{field_i64, PeerAddr};
+
+/// Use the same current public selection for preview and display. Check both
+/// album and image visibility even if a public image remains in a private album.
+pub(super) async fn avatar_album_urls(state: &AppState, id: i64) -> pixora_core::Result<Vec<String>> {
+    let rows = state.repo.db().fetch_all(
+        "SELECT b.sha256,b.ext FROM images i JOIN albums a ON i.album_id=a.id AND i.owner_id=a.owner_id
+         JOIN users u ON u.id=a.owner_id JOIN blobs b ON b.id=i.blob_id
+         WHERE a.id=? AND a.visibility='public' AND a.deleted_at IS NULL AND u.status='active'
+         AND i.visibility='public' AND i.deleted_at IS NULL AND i.taken_down=0
+         ORDER BY i.id DESC LIMIT 40",
+        pixora_repo::Args::new().int(id)
+    ).await?;
+    let mut urls = Vec::with_capacity(rows.len());
+    let root = state.direct_root().await;
+    for r in rows {
+        let url = AppState::image_url(&root, &pixora_repo::get_str(&r, "sha256")?, &pixora_repo::get_str(&r, "ext")?, true);
+        if !urls.contains(&url) { urls.push(url); }
+    }
+    Ok(urls)
+}
 
 /// `GET /api/v1/site` — 公开。
 ///
@@ -44,13 +64,9 @@ pub async fn site(
         Err(err) => return crate::http::error_response(err),
     };
 
-    // 访客没有会话，也就没有会话下发的 CSRF 令牌。游客上传、浏览计数这些
+    // 访客没有会话，也就没有会话下发的 CSRF 令牌。浏览计数等
     // 匿名写操作都要双提交，所以每次访客拿站点信息时都补一枚——它本身
     // 不授权任何东西，只是「同一个浏览器」的凭据。
-    let guest_limits = match (auth.is_none(), state.guest_uploader().await) {
-        (true, Ok(Some(user))) => state.effective_upload_limits(&user).await.ok(),
-        _ => None,
-    };
     let csrf_cookie = match &auth {
         None if crate::http::cookie_value(&headers, crate::http::CSRF_COOKIE).is_none() => {
             pixora_crypto::token::new_csrf_token()
@@ -87,30 +103,16 @@ pub async fn site(
         Ok(value) => value,
         Err(err) => return crate::http::error_response(err),
     };
-    // 头像合集：管理员可以传一组图，或直接用一个公开相册当头像池。
-    // 配了相册就以相册里的公开图为准（每次请求随机取一批，前端再从中挑一张）。
-    let default_avatars = match state.settings.default_avatar_album().await {
-        Ok(Some(album_id)) => {
-            let mut filter = RandomFilter::default();
-            filter.public_only = true;
-            filter.album_ids = vec![album_id];
-            match state.repo.random_images(&filter, 40).await {
-                Ok(items) if !items.is_empty() => {
-                    let mut urls = Vec::with_capacity(items.len());
-                    for view in &items {
-                        urls.push(state.direct_url(&view.sha256, &view.ext, true).await);
-                    }
-                    urls
-                }
-                // 相册被删/转私有：退回上传的那组，别把头像整个弄没
-                _ => state.settings.default_avatar_urls().await.unwrap_or_default(),
-            }
-        }
-        _ => match state.settings.default_avatar_urls().await {
-            Ok(value) => value,
-            Err(err) => return crate::http::error_response(err),
-        },
+    let mut default_avatars = match state.settings.default_avatar_album().await {
+        Ok(Some(id)) => avatar_album_urls(&state, id).await.unwrap_or_default(),
+        _ => Vec::new(),
     };
+    if default_avatars.is_empty() {
+        default_avatars = match state.settings.default_avatar_urls().await {
+            Ok(value) => value,
+            Err(err) => return error_response(err),
+        };
+    }
     let terms = match terms_summary(&state, auth.as_ref()).await {
         Ok(value) => value,
         Err(err) => return crate::http::error_response(err),
@@ -173,10 +175,14 @@ pub async fn site(
             .await
             .unwrap_or(0),
         "registration_open": registration_open,
+        "page_art": state.settings.page_art().await.unwrap_or_default(),
         "registration_closed_reason": registration_closed_reason,
         // 注册邮箱白名单：注册页据此提前说明「只收这些域名」，
         // 免得用户填完邮箱、点了发码才知道不行
         "register_email_domains": site.email_domains.domains(),
+        "about":state.settings.string("site.about","").await.unwrap_or_default(),
+        "feedback_enabled":!state.settings.string("feedback.to","").await.unwrap_or_default().is_empty(),
+        "site_mode": site.site_mode,
         "plaza_public": site.plaza_public,
         // 首页公告：只要有正文就下发；enabled 关掉时前端不弹。
         // version 由标题与正文算出，用户确认后前端按它记住，改了内容会重新弹
@@ -205,9 +211,14 @@ pub async fn site(
         "background": background,
         // 多图背景与展示参数；旧前端只读 background，新前端优先读 backgrounds
         "backgrounds": site.background_urls,
-        // 移动端单独一组；空数组表示沿用桌面端
+        // 移动端单独一组；空数组表示手机上没有壁纸
         "backgrounds_mobile": site.background_urls_mobile,
+        // 暗色主题专用的一组；空数组表示暗色下没有壁纸
+        "backgrounds_dark": site.background_urls_dark,
+        "backgrounds_mobile_dark": site.background_urls_mobile_dark,
         "background_opacity": site.background_opacity,
+        // 壁纸上卡片的不透明度（百分比），前端写进 --card-alpha
+        "card_opacity": site.card_opacity,
         "background_blur": site.background_blur,
         "background_mode": site.background_mode,
         "background_interval": site.background_interval,
@@ -234,16 +245,7 @@ pub async fn site(
         "terms": terms,
         // 未登录也能上传时，前端照着访客账号那套额度限流：队列深度、单批张数、
         // 并发都按它来，不然本地排了一堆、服务端一件件拒
-        "guest_upload": guest_limits.as_ref().map(|limits| {
-            serde_json::json!({
-                "enabled": true,
-                "max_file_bytes": limits.max_file_bytes,
-                "max_batch_size": limits.max_batch,
-                "max_concurrent_uploads": limits.max_concurrent_uploads,
-                "queue_depth": upload.queue_depth,
-                "formats": limits.formats,
-            })
-        }),
+        "guest_upload": null,
     })));
 
     // 上面那份 body 是 finish() 拼好的，这里只需要再挂一个 Set-Cookie
@@ -274,11 +276,7 @@ async fn terms_summary(
 
     let required = match auth {
         None => false,
-        Some(auth) => state
-            .repo
-            .find_consent(auth.user.id, active.id)
-            .await?
-            .is_none(),
+        Some(auth) => state.requires_consent_for(&auth.user, active).await?,
     };
 
     Ok(serde_json::json!({
@@ -286,6 +284,17 @@ async fn terms_summary(
         "version": active.version,
         "articles": active.article_count(),
     }))
+}
+
+/// 限制模糊搜索长度与标签子查询数，兼容广场显示的 40 个热门标签。
+pub(super) fn validate_discovery_query(q: Option<&str>, tags: &[String]) -> pixora_core::Result<()> {
+    if q.is_some_and(|s| s.chars().count() > 120) {
+        return Err(AppError::bad_request("搜索内容最多 120 个字符"));
+    }
+    if tags.len() > 40 || tags.iter().any(|t| t.chars().count() > 32) {
+        return Err(AppError::bad_request("最多筛选 40 个标签，每个标签最多 32 个字符"));
+    }
+    Ok(())
 }
 
 /// `GET /api/v1/plaza` — 公开。
@@ -304,15 +313,15 @@ pub async fn plaza(
         Ok(auth) => auth,
         Err(err) => return crate::http::error_response(err),
     };
-    let site = match state.settings.site(state.config.base_url.as_deref()).await {
-        Ok(site) => site,
+    if let Some(auth) = auth.as_ref() {
+        if let Err(resp) = super::ensure_scope(auth, "read") {
+            return resp;
+        }
+    }
+    let allowed = match state.plaza_album_scope(auth.is_some()).await {
+        Ok(ids) => ids,
         Err(err) => return crate::http::error_response(err),
     };
-    if !site.plaza_public && auth.is_none() {
-        return crate::http::error_response(AppError::Forbidden(
-            "站点已关闭广场公开浏览，登录后可以查看".into(),
-        ));
-    }
 
     // 标签多选：优先读 `tags=a,b`，也兼容旧的单标签 `tag=`
     let mut tags: Vec<String> = Vec::new();
@@ -330,17 +339,21 @@ pub async fn plaza(
         }
     }
 
+    let keyword = parse_str(&query, "q");
+    if let Err(err) = validate_discovery_query(keyword, &tags) {
+        return crate::http::error_response(err);
+    }
     finish_page(
         state
             .list_plaza(
-                parse_str(&query, "q"),
+                keyword,
                 &tags,
                 parse_str(&query, "tag_mode"),
                 parse_str(&query, "sort"),
                 parse_i64(&query, "seed").unwrap_or(0).max(0) as u64,
                 parse_i64(&query, "page"),
                 parse_i64(&query, "per_page"),
-                &site.plaza_album_ids,
+                &allowed,
             )
             .await,
     )
@@ -390,8 +403,13 @@ pub async fn site_avatar(State(state): State<Arc<AppState>>, headers: HeaderMap)
 /// 筛选口径跟 `/random?scope=plaza` 一样；`collection` 取管理员命名的公开
 /// 相册合集；`custom` 取管理员填的第三方 API，由服务端代取，地址不出现在
 /// `/site` 里，也不受对方 CORS 限制。
+///
+/// `device` 和 `theme` 决定用哪一组配置。那一组没设置来源就返回空数组，
+/// 前台按「没有壁纸」处理，停在纯色背景上，不去借别组的配置。
 pub async fn background_random(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    peer: PeerAddr,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let count = params
@@ -405,12 +423,25 @@ pub async fn background_random(
         Ok(value) => value,
         Err(err) => return crate::http::error_response(err),
     };
-    // 两端可以各配一套；移动端没单独设过就用桌面端那份
+    // 四组各配各的：亮/暗 × 桌面/移动
     let mobile = params
         .get("device")
         .map(|value| value.trim().eq_ignore_ascii_case("mobile"))
         .unwrap_or(false);
-    let (source, collection, albums, api) = appearance.random_for(mobile);
+    let dark = params
+        .get("theme")
+        .map(|value| value.trim().eq_ignore_ascii_case("dark"))
+        .unwrap_or(false);
+    let pick = appearance.random_for(mobile, dark);
+    let source = pick.source.as_str();
+    let collection = pick.collection.as_str();
+    let albums = &pick.albums;
+    let api = pick.api.as_str();
+
+    // 没设置来源：这一组就没有随机图，给空数组让前台退回纯色
+    if source.is_empty() {
+        return finish::<serde_json::Value>(Ok(serde_json::json!([])));
+    }
 
     if source == "custom" {
         if api.trim().is_empty() {
@@ -418,22 +449,24 @@ pub async fn background_random(
                 "自定义随机图 API 还没填地址",
             ));
         }
-        return match fetch_custom_backgrounds(&state, &api, count).await {
+        return match fetch_custom_backgrounds(&state, api, count).await {
             Ok(urls) if !urls.is_empty() => finish::<serde_json::Value>(Ok(serde_json::json!(urls))),
             Ok(_) => crate::http::error_response(AppError::not_found("随机图")),
             Err(err) => crate::http::error_response(err),
         };
     }
 
-    let mut filter = RandomFilter::default();
-    filter.public_only = true;
+    let mut filter = RandomFilter {
+        public_only: true,
+        ..Default::default()
+    };
 
     // 合集可能压根没建、被删了，或者里面的相册后来全转成了私有。
     // 这几种情况都退回广场随机图，不能因为一个名字失效就让壁纸空着。
     let mut used_collection = false;
     if source == "collection" {
         // 手选的相册优先。两种挑法各存一份，管理员在界面上切换时不用重选
-        let mut ids: Vec<i64> = albums.clone();
+        let mut ids: Vec<i64> = albums.to_vec();
         let name = collection.trim();
         if ids.is_empty() && !name.is_empty() {
             let collections = match state.settings.plaza_collections().await {
@@ -463,6 +496,7 @@ pub async fn background_random(
                 collection = %collection,
                 albums = albums.len(),
                 mobile,
+                dark,
                 "背景随机图的合集或相册不可用，退回广场随机图"
             );
         }
@@ -474,21 +508,16 @@ pub async fn background_random(
             Ok(site) => site,
             Err(err) => return crate::http::error_response(err),
         };
-        if !site.plaza_album_ids.is_empty() {
-            let allowed = match state.repo.list_public_albums().await {
-                Ok(albums) => albums
-                    .into_iter()
-                    .map(|album| album.id)
-                    .collect::<std::collections::HashSet<_>>(),
-                Err(err) => return crate::http::error_response(err.into()),
-            };
-            filter.album_ids = site
-                .plaza_album_ids
-                .iter()
-                .copied()
-                .filter(|id| allowed.contains(id))
-                .collect();
+        if !site.plaza_public {
+            let ctx = request_context(&state, &headers, peer.addr()).await;
+            match crate::http::authenticate_optional(&state, &headers, ctx.ip.as_deref()).await {
+                Ok(Some(auth)) if auth.require_scope("read").is_ok() => {}
+                Ok(_) => return finish::<serde_json::Value>(Ok(serde_json::json!([]))),
+                Err(err) => return crate::http::error_response(err),
+            }
         }
+        // 相册后来变为私有时，在取图 SQL 内过滤，不能把空交集解释为无限制。
+        filter.album_ids = site.plaza_album_ids;
     }
 
     let picked = match state.repo.random_images(&filter, count).await {
@@ -498,10 +527,10 @@ pub async fn background_random(
     if picked.is_empty() {
         return crate::http::error_response(AppError::not_found("随机图"));
     }
-    let mut urls: Vec<String> = Vec::with_capacity(picked.len());
-    for view in &picked {
-        urls.push(state.direct_url(&view.sha256, &view.ext, false).await);
-    }
+    let root = state.direct_root().await;
+    let urls: Vec<String> = picked.iter()
+        .map(|view| AppState::image_url(&root, &view.sha256, &view.ext, false))
+        .collect();
     finish::<serde_json::Value>(Ok(serde_json::json!(urls)))
 }
 
@@ -761,7 +790,7 @@ pub async fn terms(
     // 没有生效版本就等于「没有可同意的对象」；有生效版本才看同意记录
     let required = match (auth.as_ref(), active.as_ref()) {
         (None, _) | (_, None) => false,
-        (Some(_), Some(active)) => !agreed_ids.contains(&active.id),
+        (Some(_), Some(active)) => agreed_ids.is_empty() || (active.require_reconsent && !agreed_ids.contains(&active.id)),
     };
 
     finish::<serde_json::Value>(Ok(serde_json::json!({
@@ -810,32 +839,13 @@ pub async fn terms_consent(
         Ok(value) => value,
         Err(resp) => return resp,
     };
-    let version = match state.repo.find_terms(version_id).await {
-        Ok(Some(version)) => version,
-        Ok(None) => return super::not_found("条款版本"),
-        Err(err) => return crate::http::error_response(err.into()),
-    };
-    if !version.is_active() {
-        return bad_request("该条款版本当前未生效");
+    if let Err(err) = state.record_terms_consent(
+        &auth.user, version_id, rectx.ip.as_deref(), rectx.user_agent.as_deref(),
+    ).await {
+        return crate::http::error_response(err);
     }
-
-    let now = pixora_repo::model::now();
-    if let Err(err) = state
-        .repo
-        .record_consent(
-            auth.user.id,
-            &version,
-            rectx.ip.as_deref(),
-            rectx.user_agent.as_deref(),
-            now,
-        )
-        .await
-    {
-        return crate::http::error_response(err.into());
-    }
-
     finish::<serde_json::Value>(Ok(serde_json::json!({
-        "agreed_at": rfc3339(now),
+        "agreed_at": rfc3339(pixora_repo::model::now()),
         "csrf_token": crate::http::cookie_value(&headers, crate::http::CSRF_COOKIE),
     })))
 }
@@ -881,17 +891,16 @@ pub async fn random_image(
         Ok(auth) => auth,
         Err(err) => return error_response(err),
     };
+    if let Some(auth) = auth.as_ref() {
+        if let Err(resp) = super::ensure_scope(auth, "read") {
+            return resp;
+        }
+    }
     let viewer = auth.as_ref().map(|auth| &auth.user);
-    // 广场关闭公开浏览时，随机图也一并关掉，免得成为绕过开关的后门
-    let site = match state.settings.site(state.config.base_url.as_deref()).await {
-        Ok(site) => site,
+    let allowed = match state.plaza_album_scope(viewer.is_some()).await {
+        Ok(ids) => ids,
         Err(err) => return error_response(err),
     };
-    if !site.plaza_public && viewer.is_none() {
-        return error_response(AppError::Forbidden(
-            "站点已关闭广场公开浏览，登录后可以使用随机图".into(),
-        ));
-    }
 
     let param = |key: &str| {
         params
@@ -921,21 +930,7 @@ pub async fn random_image(
 
     match scope.as_str() {
         "plaza" => {
-            if !site.plaza_album_ids.is_empty() {
-                let allowed = match state.repo.list_public_albums().await {
-                    Ok(albums) => albums.into_iter().map(|album| album.id).collect::<std::collections::HashSet<_>>(),
-                    Err(err) => return error_response(err.into()),
-                };
-                filter.album_ids = site
-                    .plaza_album_ids
-                    .iter()
-                    .copied()
-                    .filter(|id| allowed.contains(id))
-                    .collect();
-                if filter.album_ids.is_empty() {
-                    return error_response(AppError::not_found("图片"));
-                }
-            }
+            filter.album_ids = allowed;
         }
         "mine" => {
             let Some(user) = viewer else {
@@ -1035,6 +1030,9 @@ pub async fn random_image(
         if album.visibility != "public" && !can_private {
             return error_response(AppError::not_found("相册"));
         }
+        if !filter.album_ids.is_empty() && !filter.album_ids.contains(&album.id) {
+            return error_response(AppError::not_found("图片"));
+        }
         public_only = !can_private;
         filter.album_ids = vec![album.id];
         filter.owner_id = Some(album.owner_id);
@@ -1086,6 +1084,9 @@ pub async fn random_image(
     }
     tags.sort();
     tags.dedup();
+    if let Err(err) = validate_discovery_query(filter.query.as_deref(), &tags) {
+        return error_response(err);
+    }
     let tag_mode = param("tag_mode").unwrap_or("all").to_ascii_lowercase();
     if tag_mode == "any" {
         filter.tags_any = tags;
@@ -1166,7 +1167,7 @@ pub async fn random_image(
     filter.seed = parse_i64(&params, "seed")
         .unwrap_or(0)
         .max(0) as u64;
-    filter.public_only = public_only;
+    filter.public_only = public_only || scope == "plaza";
 
     let count = match parse_i64(&params, "count") {
         None => 1,
@@ -1182,10 +1183,11 @@ pub async fn random_image(
     }
 
     let mut payloads: Vec<serde_json::Value> = Vec::with_capacity(picked.len());
+    let root = state.direct_root().await;
     for view in &picked {
-        let url = state.direct_url(&view.sha256, &view.ext, false).await;
-        let thumb = state.direct_url(&view.sha256, &view.ext, true).await;
-        payloads.push(serde_json::json!({
+        let url = AppState::image_url(&root, &view.sha256, &view.ext, false);
+        let thumb = AppState::image_url(&root, &view.sha256, &view.ext, true);
+        let mut payload = serde_json::json!({
             "url": url,
             "thumb_url": thumb,
             "id": view.id,
@@ -1194,8 +1196,11 @@ pub async fn random_image(
             "size": view.size,
             "ext": view.ext,
             "tags": view.tags,
-            "owner_uid": view.owner_uid,
-        }));
+        });
+        if viewer.is_some_and(|user| user.id == view.owner_id || user.is_admin()) {
+            payload["owner_uid"] = serde_json::json!(view.owner_uid);
+        }
+        payloads.push(payload);
     }
 
     if payloads.len() > 1 || param("format").map(|value| value == "json").unwrap_or(false) {

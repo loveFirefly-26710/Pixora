@@ -47,8 +47,8 @@ pub async fn register_code(
             "sent": true,
             "expires_in": sent.expires_in,
             "resend_after": sent.resend_after,
-            // 没配 SMTP 时把验证码带出来（仅本地开发；配了 SMTP 恒为 null）
-            "debug_code": sent.debug_code,
+            // 保留旧版响应字段，验证码只通过邮件发送。
+            "debug_code": null,
         }))),
         Err(err) => error_response(err),
     }
@@ -78,16 +78,19 @@ pub async fn register(
         Err(resp) => return resp,
     };
 
+    let nickname=match super::console::nickname(body.get("nickname").and_then(|v|v.as_str()).unwrap_or("")){Ok(n)=>n,Err(err)=>return error_response(err)};
     match state
         .register(&email, &code, &password, &rectx.device())
         .await
     {
-        Ok(outcome) => finish::<serde_json::Value>(Ok(serde_json::json!({
+        Ok(outcome) => {
+            if let Err(e)=super::console::set_name(&state,outcome.user.id,&nickname).await{return error_response(e)}
+            finish::<serde_json::Value>(Ok(serde_json::json!({
             "uid": outcome.user.uid,
             "email": outcome.user.email,
             "quota_bytes": outcome.user.quota_bytes,
             "default_album_id": outcome.default_album_id,
-        }))),
+        })))},
         Err(err) => error_response(err),
     }
 }
@@ -205,9 +208,16 @@ pub async fn logout(
     peer: PeerAddr,
 ) -> Response {
     let rectx = request_context(&state, &headers, peer.addr()).await;
-    if let Some(token) = session_cookie(&headers) {
+    let session = session_cookie(&headers);
+    let original = crate::http::impersonator_cookie(&headers);
+    if session.is_some() || original.is_some() {
+        if let Err(err) = crate::http::verify_csrf(None, &headers, &axum::http::Method::POST) {
+            return error_response(err);
+        }
+    }
+    for token in [session, original].into_iter().flatten() {
         if let Err(err) = state.logout(&token, &rectx.device()).await {
-            tracing::warn!(error = %err, "登出时吊销会话失败");
+            return error_response(err);
         }
     }
     // Bearer / X-API-Key 也可以调登出：语义是「撤销这个令牌」，
@@ -215,7 +225,7 @@ pub async fn logout(
     if let Some(token) = api_token(&headers) {
         if let Ok((user, record)) = state.authenticate_token(&token).await {
             if let Err(err) = state.repo.revoke_api_token(record.id, user.id).await {
-                tracing::warn!(error = %err, "登出时撤销令牌失败");
+                return error_response(err.into());
             }
         }
     }
@@ -253,7 +263,7 @@ pub async fn password_code(
             "sent": true,
             "expires_in": sent.expires_in,
             "resend_after": sent.resend_after,
-            "debug_code": sent.debug_code,
+            "debug_code": null,
         }))),
         Err(err) => error_response(err),
     }

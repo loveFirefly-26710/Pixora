@@ -1,5 +1,6 @@
+import {accountLabel as displayUser} from "../core/state";
 /**
- * 系统日志：账号历史。
+ * 操作日志：账号历史。
  *
  * 一个账号的一生都在这一页：什么时候注册的、换过哪几次邮箱、被谁暂停过、
  * 什么时候注销的，以及登录与访问记录。数据来自审计流水（以 UID 为目标），
@@ -38,6 +39,7 @@ interface AccountLogRow {
   /** 审计原始目标：账号 UID，或系统配置标识（settings / cidr / backend:id） */
   target?: string | null;
   email: string | null;
+  nickname?: string | null;
   actor_kind: "self" | "admin" | "system" | "unknown";
   actor_label: string;
   actor_id: number | null;
@@ -89,8 +91,8 @@ export async function render(ctx: PageContext): Promise<void> {
 
   pad.append(
     pageHead(
-      "系统日志",
-      "账号与系统操作历史：用户管理相关的注册、资料、额度、处置、注销等记录归入「账户信息」，系统设置、IP 黑白名单、存储与条款等变更归入「系统设置」。账号注销之后这些记录仍然保留，并标明每一步是本人还是管理员操作的。",
+      "操作日志",
+      "按账号、操作类型和时间查找历史记录。账号注销后仍保留审计记录。",
     ),
   );
 
@@ -98,49 +100,70 @@ export async function render(ctx: PageContext): Promise<void> {
   const actionSelect = select(FILTERS, ctx.query.get("action") ?? "");
   const searchInput = textInput({
     value: ctx.query.get("query") ?? "",
-    placeholder: "搜索 UID / 邮箱 / IP…",
+    placeholder: "搜索昵称、邮箱、UID 或 IP",
   });
+  actionSelect.setAttribute("aria-label","筛选日志动作");
+  searchInput.setAttribute("aria-label","搜索操作日志");
   const searchBtn = h("button.btn.sm", { type: "button", text: "查询" });
 
+  const clearFilters = h("button.btn.sm",{type:"button",text:"清除筛选",hidden:!ctx.query.toString(),on:{click:()=>navigate("/admin/logs",{replace:true})}});
   const body = h("div");
   const foot = h("div");
 
-  const current = (): { action: string; query: string; uid: string } => ({
-    action: actionSelect.value,
-    query: searchInput.value.trim(),
-    uid: uidFilter,
-  });
+  const start=h("input.f",{type:"date",value:ctx.query.get("start")??"","aria-label":"开始日期"});
+  const end=h("input.f",{type:"date",value:ctx.query.get("end")??"","aria-label":"结束日期"});
+  const current=()=>({action:actionSelect.value,query:searchInput.value.trim(),uid:uidFilter});
+  // Local calendar boundaries also cover daylight saving transitions.
+  function midnight(value:string,next=false){
+    if(!value)return undefined;
+    const d=new Date(value+"T00:00:00");
+    if(next)d.setDate(d.getDate()+1);
+    return Math.floor(d.getTime()/1000);
+  }
 
   /** 条件变了就重查第一页，并把条件写进地址栏——刷新、分享、从别处带着条件进来都对得上。 */
   const reload = (): void => {
     const filter = current();
+    end.setCustomValidity(start.value&&end.value&&end.valueAsNumber<start.valueAsNumber?"结束日期不能早于开始日期":"");
+    if(!start.reportValidity()||!end.reportValidity())return;
     const params = new URLSearchParams();
+    if(start.value)params.set("start",start.value);
+    if(end.value)params.set("end",end.value);
     if (filter.action) params.set("action", filter.action);
     if (filter.query) params.set("query", filter.query);
     if (filter.uid) params.set("uid", filter.uid);
     const search = params.toString();
     navigate(`/admin/logs${search ? `?${search}` : ""}`, { replace: true });
-    void load(1);
   };
 
+  let active: AbortController | undefined;
+  ctx.signal.addEventListener("abort",()=>active?.abort(),{once:true});
   async function load(page: number): Promise<void> {
+    if(ctx.signal.aborted)return;
+    active?.abort();
+    const {signal}=active=new AbortController();
     const filter = current();
     // 查下一页、换筛选都走这里，已有内容时别摆占位，页面高度一塌就跳回顶部
     const restoreScroll = keepScroll();
     const first = !body.hasChildNodes();
-    if (first) mount(body, loadingBlock("正在读取系统日志…"));
+    if (first) mount(body, loadingBlock("正在读取操作日志…"));
     mount(foot);
     try {
       const result = await requestPage<AccountLogRow>("/admin/logs", {
+        signal,
         query: {
           action: filter.action || undefined,
           query: filter.query || undefined,
           uid: filter.uid || undefined,
+          since: midnight(start.value),
+          until: midnight(end.value,true),
           page,
         },
       });
+      if(signal.aborted)return;
+      if (result.items.length === 0 && page>1) return load(Math.max(1,result.meta.total_pages));
       if (result.items.length === 0) {
-        mount(body, emptyState("📄", "还没有系统日志记录。"));
+        mount(body, emptyState("📄", ctx.query.toString()?"没有符合筛选条件的日志。":"还没有操作日志记录。"));
         restoreScroll();
         return;
       }
@@ -162,15 +185,16 @@ export async function render(ctx: PageContext): Promise<void> {
       mount(foot, pagination(result.meta, (next) => void load(next)) ?? "");
       restoreScroll();
     } catch (err) {
-      mount(body, errorBlock(err, () => void load(page)));
+      if(!signal.aborted)mount(body, errorBlock(err, () => void load(page)));
     }
   }
 
   searchBtn.addEventListener("click", () => reload());
   searchInput.addEventListener("keydown", (event) => {
-    if ((event as KeyboardEvent).key === "Enter") reload();
+    if (event.key === "Enter" && !event.isComposing) reload();
   });
   actionSelect.addEventListener("change", () => reload());
+  start.oninput=end.oninput=()=>end.setCustomValidity("");
 
   pad.append(
     h(
@@ -178,16 +202,18 @@ export async function render(ctx: PageContext): Promise<void> {
       null,
       h("h4", null, "筛选"),
       h(
-        "div.row",
+        "div.log-filters",
         null,
-        h("div.fld", null, h("label.f", { text: "动作" }), actionSelect),
-        h("div.fld", null, h("label.f", { text: "搜索" }), searchInput),
+        h("label.fld", null, h("span.f", { text: "动作" }), actionSelect),
+        h("label.fld", null, h("span.f", { text: "搜索" }), searchInput),
+        h("label.fld", null, h("span.f", { text: "开始日期" }), start),
+        h("label.fld", null, h("span.f", { text: "结束日期" }), end),
       ),
-      h("div.flexline", { style: { marginTop: "10px" } }, searchBtn),
+      h("div.flexline", { style: { marginTop: "10px",marginBottom:"12px" } }, searchBtn,clearFilters),
       qtip(
         "info",
         null,
-        "这里同时记录管理员修改系统设置、IP 黑白名单、存储配置等操作。账号被注销后，相关记录不会跟着消失——注销这件事本身就是要留档的。想看某个账号的全部历史，在用户管理里点它那一行的「操作日志」。",
+        "按本地时间查询，包含结束日期当天。点击账号可仅查看该账号的记录。",
       ),
     ),
     h("div", { style: { marginTop: "14px" } }, body),
@@ -212,10 +238,10 @@ function accountCell(row: AccountLogRow): HTMLElement {
     null,
     h("button.btn.sm.gho", {
       type: "button",
-      text: `u_${uid}`,
+      text: row.email?displayUser({email:row.email,nickname:row.nickname??undefined}):uid,
       on: { click: () => navigate(`/admin/logs?uid=${encodeURIComponent(uid)}`) },
     }),
-    row.email ? h("div.mono", { style: { fontSize: "11.5px", color: "var(--muted)" }, text: row.email }) : null,
+    row.email ? h("div.mono", { style: { fontSize: "11.5px", color: "var(--muted)" }, text: "UID "+uid }) : null,
   );
 }
 
@@ -225,6 +251,7 @@ function systemTargetLabel(row: AccountLogRow): string {
   switch (row.action) {
     case "settings_change":
       if (target === "settings") return "系统设置";
+      if (target === "assets.cleanup") return "头像与壁纸";
       if (target === "ratelimit:global") return "全局频率限制";
       if (target === "ratelimit:on_breach") return "超限处理策略";
       if (target === "capacity") return "容量阈值";
@@ -344,9 +371,17 @@ function describeDetail(row: AccountLogRow): string {
     }
     case "settings_change": {
       const target = row.target ?? "";
-      if (target === "settings") {
+      if (target === "assets.cleanup") {
+        parts.push("清理未引用素材 "+Number(detail.removed??0)+" 张，跳过 "+Number(detail.skipped??0)+" 张");
+      } else if (target === "settings") {
         const keys = Array.isArray(detail["keys"]) ? detail["keys"] : [];
-        const names = keys.filter((key): key is string => typeof key === "string");
+        const titles=new Map([
+          ["site.default_avatars","默认头像合集"],["site.default_avatar_album","头像来源相册"],
+          ["site.default_avatar","默认头像"],["appearance.backgrounds","桌面壁纸"],
+          ["appearance.backgrounds_mobile","移动壁纸"],["appearance.backgrounds_dark","深色桌面壁纸"],
+          ["appearance.backgrounds_mobile_dark","深色移动壁纸"],["site.name","站点名称"]
+        ]);
+        const names = keys.filter((key): key is string => typeof key === "string").map(key=>titles.get(key)??key);
         parts.push(
           names.length > 0
             ? `更新 ${names.length} 项设置：${names.slice(0, 4).join("、")}${names.length > 4 ? "…" : ""}`

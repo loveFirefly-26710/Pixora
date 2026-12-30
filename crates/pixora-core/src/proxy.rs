@@ -85,7 +85,7 @@ fn build_no_proxy(
         .into_iter()
         .flatten()
     {
-        for entry in raw.split(|ch| ch == ',' || ch == ';') {
+        for entry in raw.split([',', ';']) {
             let entry = normalize_no_proxy_entry(entry);
             if !entry.is_empty() && !rules.iter().any(|rule| rule.eq_ignore_ascii_case(&entry)) {
                 rules.push(entry);
@@ -130,7 +130,7 @@ fn ipv4_wildcard_to_cidr(value: &str) -> Option<String> {
 fn display_of(url: &str) -> String {
     let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let authority = rest
-        .split(|ch| ch == '/' || ch == '?' || ch == '#')
+        .split(['/', '?', '#'])
         .next()
         .unwrap_or(rest);
     authority

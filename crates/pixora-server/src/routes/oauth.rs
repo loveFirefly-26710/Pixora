@@ -207,7 +207,7 @@ pub async fn oauth_callback(
     }
     let oauth_state = match state.verify_state(&state_token) {
         Ok(value) => value,
-        Err(err) => return with_state_cleared(&state, fail_redirect(err.message().as_str())),
+        Err(err) => return with_state_cleared(&state, fail_redirect(err.client_message().as_str())),
     };
     if oauth_state.provider != provider_name {
         return with_state_cleared(&state, fail_redirect("登录状态对不上，请重新发起"));
@@ -222,7 +222,7 @@ pub async fn oauth_callback(
     let client = match state.get_oauth_client(&provider_name).await {
         Ok(Some(client)) => client,
         Ok(None) => return with_state_cleared(&state, fail_redirect("这个登录方式没有配置好")),
-        Err(err) => return with_state_cleared(&state, fail_redirect(err.message().as_str())),
+        Err(err) => return with_state_cleared(&state, fail_redirect(err.client_message().as_str())),
     };
 
     // 换令牌 + 读账号整段包一个硬超时。
@@ -240,7 +240,7 @@ pub async fn oauth_callback(
         match tokio::time::timeout(std::time::Duration::from_secs(25), exchange).await {
             Ok(Ok(pair)) => pair,
             Ok(Err(err)) => {
-                return with_state_cleared(&state, fail_redirect(err.message().as_str()))
+                return with_state_cleared(&state, fail_redirect(err.client_message().as_str()))
             }
             Err(_) => {
                 return with_state_cleared(
@@ -280,7 +280,7 @@ pub async fn oauth_callback(
                 &state,
                 redirect(&format!("/#/account/security?bound={provider_name}")),
             ),
-            Err(err) => with_state_cleared(&state, fail_redirect(err.message().as_str())),
+            Err(err) => with_state_cleared(&state, fail_redirect(err.client_message().as_str())),
         };
     }
 
@@ -320,7 +320,7 @@ pub async fn oauth_callback(
             let cookies = merge_cookies(clear_state_cookie(&state), ticket_cookie(&state, &ticket));
             with_cookies(response, cookies)
         }
-        Err(err) => with_state_cleared(&state, fail_redirect(err.message().as_str())),
+        Err(err) => with_state_cleared(&state, fail_redirect(err.client_message().as_str())),
     }
 }
 

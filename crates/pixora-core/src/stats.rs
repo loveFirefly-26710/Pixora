@@ -165,6 +165,7 @@ pub struct StorageTotals {
 /// 单个用户的占用。饼图与「回收站谁没清」共用一份。
 #[derive(Debug, Clone, Serialize)]
 pub struct UserUsageView {
+    pub nickname:String,
     pub user_id: i64,
     pub email: String,
     /// 实体条数（原图 + 缩略图）
@@ -467,7 +468,13 @@ impl AppState {
             // 这些是运维口径，摆在注册页上对访客没有任何用处，还会天天变。
             // 管理员要看的是详细那句，走 `auto_close_reason`（配额页）
             Some(_) => Ok((false, Some(PUBLIC_CLOSED_REASON.to_string()))),
-            None => Ok((true, None)),
+            None => {
+                let raw = self.settings.raw(keys::REGISTER_EMAIL_DOMAINS).await?;
+                if crate::settings::RegisterDomains::parse(raw.as_deref()).is_empty() {
+                    return Ok((false, Some(PUBLIC_CLOSED_REASON.to_string())));
+                }
+                Ok((true, None))
+            }
         }
     }
 
@@ -581,6 +588,7 @@ impl AppState {
 fn user_usage_view(row: &pixora_repo::model::UserStorageStat) -> UserUsageView {
     UserUsageView {
         user_id: row.user_id,
+        nickname:row.nickname.clone(),
         email: row.email.clone(),
         count: row.count,
         bytes: row.bytes,
@@ -666,10 +674,10 @@ mod tests {
             accel_prefix: None,
             secure_cookies: false,
             samesite: crate::config::SameSite::Lax,
-            dev_return_codes: false,
             log_level: "error".into(),
         };
         let state = AppState::bootstrap(config).await.expect("装配 AppState");
+        state.settings.set(crate::settings::keys::REGISTER_EMAIL_DOMAINS, "example.com").await.expect("配置注册域名");
         (state, dir)
     }
 

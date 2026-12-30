@@ -15,6 +15,29 @@ use crate::model::*;
 use crate::repo::{window_start, Repo};
 
 impl Repo {
+    /// Hourly cohorts for the dashboard. Only retained records are counted.
+    pub async fn dashboard_history(&self, days: i64) -> Result<HashMap<String, HashMap<String, i64>>> {
+        let dialect = self.db.dialect();
+        let mut series = HashMap::new();
+        for (key, table, stamp, filter, aggregate) in [
+            ("uploads", "images", "upload_time", "deleted_at IS NULL", "COUNT(*)".to_owned()),
+            ("users", "users", "created_at", "1=1", "COUNT(*)".to_owned()),
+            ("storage", "blobs", "created_at", "ref_count > 0", dialect.sum_i64("size")),
+        ] {
+            let bucket = dialect.hour_expr(stamp);
+            let sql = format!("SELECT {bucket} AS bucket, {aggregate} AS total FROM {table} WHERE {filter} AND {stamp} >= ? GROUP BY {bucket}");
+            let start = window_start(if key == "uploads" { days } else { 9 });
+            let rows = self.db.fetch_all(&sql, Args::new().text(ts(start))).await?;
+            let mut counts = HashMap::new();
+            for row in rows {
+                let point = trend_point_from(&row)?;
+                counts.insert(point.bucket, point.count);
+            }
+            series.insert(key.to_owned(), counts);
+        }
+        Ok(series)
+    }
+
     /// 存储面板：占用、去重收益、分布、趋势与最近上传一次组装齐。
     ///
     /// 这里有两套「占用」，界面上是两个位置，别混：

@@ -75,7 +75,7 @@ impl KeySource {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub bind: SocketAddr,
     pub db_driver: DbDriver,
@@ -102,15 +102,20 @@ pub struct Config {
     pub accel_prefix: Option<String>,
     /// Cookie 是否带 Secure。默认按 base_url 是否 https 决定。
     pub secure_cookies: bool,
-    /// 是否把邮箱验证码放进 API 响应里（仅供本机开发）。默认关。
-    ///
-    /// 默认关是有理由的：只要 SMTP 没配好（比如填了服务器却漏了发信地址），
-    /// 服务端就发不出邮件——如果这时回显验证码，任何能调注册接口的人都能
-    /// 用别人的邮箱把账号建出来。验证码始终会写进服务端日志，本机开发看日志即可。
-    pub dev_return_codes: bool,
     pub log_level: String,
     /// 会话 Cookie 的 `SameSite`。前后端同源部署，默认 `Lax`。
     pub samesite: SameSite,
+}
+
+// 只列出排障需要的非敏感字段。DSN、安装口令和主密钥不得出现在 Debug 中。
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("bind", &self.bind)
+            .field("db_driver", &self.db_driver)
+            .field("secure_cookies", &self.secure_cookies)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Config {
@@ -131,6 +136,12 @@ impl Config {
 
         let data_dir = PathBuf::from(env("PIXORA_DATA_DIR").unwrap_or_else(|| "./data".into()));
 
+        // 首次启动要先有数据目录，显式配置的外部密钥路径仍由部署方管理。
+        std::fs::create_dir_all(&data_dir).map_err(|err| {
+            AppError::Config(format!(
+                "无法建立数据目录，请检查 PIXORA_DATA_DIR 及权限。{err}"
+            ))
+        })?;
         let (master_key, key_source) = load_master_key(&data_dir)?;
         let (install_token, install_token_source) = load_install_token(&data_dir)?;
 
@@ -190,13 +201,6 @@ impl Config {
                 .map(PathBuf::from),
             accel_prefix: env("PIXORA_ACCEL_PREFIX"),
             secure_cookies,
-            dev_return_codes: matches!(
-                env("PIXORA_DEV_RETURN_CODES")
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "1" | "true" | "yes"
-            ),
             log_level: env("RUST_LOG").unwrap_or_else(|| "info".into()),
             samesite,
         })
@@ -256,101 +260,173 @@ fn load_master_key(data_dir: &Path) -> Result<(Option<MasterKey>, KeySource)> {
         .map(PathBuf::from)
         .unwrap_or_else(|| data_dir.join("master.key"));
 
-    if key_path.exists() {
-        let raw = std::fs::read_to_string(&key_path)
-            .map_err(|err| AppError::Config(format!("读取密钥文件失败：{err}")))?;
-        let key = MasterKey::parse(&raw)?;
-        return Ok((Some(key), KeySource::File(key_path)));
-    }
+    load_or_create_master_key(&key_path)
+}
 
-    // 数据目录不可写时不要硬造密钥，让上层明确知道「没有密钥」
-    if let Err(err) = std::fs::create_dir_all(data_dir) {
-        tracing::warn!(dir = %data_dir.display(), error = %err, "数据目录不可用，跳过主密钥生成");
-        return Ok((None, KeySource::Missing));
+/// 独占创建，不覆盖另一进程已经写入的文件。Unix 在创建时就限制为属主可读写。
+fn write_new_secret(path: &Path, value: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options.open(path)?;
+    file.write_all(value.as_bytes())?;
+    file.sync_all()
+}
 
-    match MasterKey::generate() {
-        Ok(key) => {
-            match std::fs::write(&key_path, key.to_hex()) {
-                Ok(()) => {
-                    restrict_permissions(&key_path);
-                    tracing::warn!(
-                        path = %key_path.display(),
-                        "未配置 PIXORA_MASTER_KEY，已自动生成主密钥文件。生产环境建议改用环境变量注入，并把该文件纳入备份。"
-                    );
-                    Ok((Some(key), KeySource::Generated(key_path)))
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "主密钥写入失败，本次运行不加密新凭据");
-                    Ok((Some(key), KeySource::Missing))
-                }
-            }
+fn read_secret_file(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(value) if value.trim().is_empty() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "文件为空，请检查挂载及备份",
+        )),
+        Ok(value) => Ok(Some(value.trim().to_owned())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn load_or_create_master_key(key_path: &Path) -> Result<(Option<MasterKey>, KeySource)> {
+    let read = || {
+        read_secret_file(key_path)
+            .map_err(|err| AppError::Config(format!("读取主密钥文件失败，请检查挂载和权限。{err}")))
+    };
+    let existing = |raw: String| -> Result<_> {
+        Ok((
+            Some(MasterKey::parse(&raw)?),
+            KeySource::File(key_path.to_owned()),
+        ))
+    };
+    if let Some(raw) = read()? {
+        return existing(raw);
+    }
+    let key = MasterKey::generate()?;
+    match write_new_secret(key_path, &key.to_hex()) {
+        Ok(()) => {
+            tracing::warn!(
+                path = %key_path.display(),
+                "已生成主密钥文件，请限制读取权限并单独备份"
+            );
+            Ok((Some(key), KeySource::Generated(key_path.to_owned())))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let raw = read()?.ok_or_else(|| {
+                AppError::Config("主密钥文件在启动期间发生变化，请检查后重试".into())
+            })?;
+            existing(raw)
         }
         Err(err) => {
-            tracing::warn!(error = %err, "主密钥生成失败");
+            // 临时密钥加密的数据在重启后无法解密。沿用无主密钥模式，禁止写入新凭据。
+            tracing::error!(error = %err, "主密钥无法保存，已停用需要主密钥的操作。请检查文件权限或配置 PIXORA_MASTER_KEY");
             Ok((None, KeySource::Missing))
         }
     }
 }
 
-/// 密钥文件只给属主读写。Windows 上不做额外处理（ACL 需要专门 API，
-/// 而生产环境是 Linux 容器）。
-fn restrict_permissions(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-}
-
-/// 安装口令的加载顺序：环境变量 → 数据目录里的文件 → 自动生成。
-///
-/// 这个值只在未安装时有意义，但它会一直留在数据目录里：安装完成后接口整体
-/// 404，口令不再是入口；留着可以让重装/排障时不必猜一个一次性值。
+/// 已安装实例不会再使用安装口令。只读部署没有该文件时，仍可启动已安装的站点。
 fn load_install_token(data_dir: &Path) -> Result<(String, String)> {
     if let Some(raw) = env("PIXORA_INSTALL_TOKEN") {
         return Ok((raw, "环境变量 PIXORA_INSTALL_TOKEN".into()));
     }
-
     let path = data_dir.join("install.token");
-    if path.exists() {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            let token = raw.trim();
-            if !token.is_empty() {
-                return Ok((token.to_string(), format!("文件 {}", path.display())));
-            }
-        }
-    }
-
-    if let Err(err) = std::fs::create_dir_all(data_dir) {
-        tracing::warn!(dir = %data_dir.display(), error = %err, "数据目录不可用，安装口令只留在内存");
-        return Ok((
-            pixora_crypto::token::new_csrf_token()?,
-            "内存（数据目录不可写）".into(),
-        ));
-    }
-
-    let token = pixora_crypto::token::new_csrf_token()?;
-    match std::fs::write(&path, &token) {
-        Ok(()) => {
-            restrict_permissions(&path);
-            Ok((token, format!("首次启动自动生成，已写入 {}", path.display())))
-        }
+    match load_or_create_install_token(&path) {
+        Ok(token) => Ok((token, "数据目录的 install.token".into())),
         Err(err) => {
-            tracing::warn!(error = %err, "安装口令写入失败，本次运行使用内存口令");
-            Ok((token, "内存（写入失败）".into()))
+            tracing::warn!(error = %err, "安装口令不可用。首次安装请配置 PIXORA_INSTALL_TOKEN 或检查数据目录权限");
+            Ok((String::new(), "不可用".into()))
         }
     }
 }
 
+fn load_or_create_install_token(path: &Path) -> Result<String> {
+    let read = || {
+        read_secret_file(path).map_err(|err| AppError::Config(format!("读取安装口令失败。{err}")))
+    };
+    if let Some(token) = read()? {
+        return Ok(token);
+    }
+    let token = pixora_crypto::token::new_csrf_token()?;
+    match write_new_secret(path, &token) {
+        Ok(()) => Ok(token),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => read()?
+            .ok_or_else(|| AppError::Config("安装口令文件在启动期间发生变化，请检查后重试".into())),
+        Err(err) => Err(AppError::Config(format!("安装口令无法保存。{err}"))),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_reuses_credentials_and_create_never_replaces_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("master.key");
+        let (key, source) = load_or_create_master_key(&path).unwrap();
+        assert!(matches!(source, KeySource::Generated(_)));
+        let first = key.unwrap().to_hex();
+        assert_eq!(
+            write_new_secret(&path, "replacement").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let (reloaded, source) = load_or_create_master_key(&path).unwrap();
+        assert!(matches!(source, KeySource::File(_)));
+        assert!(first == reloaded.unwrap().to_hex());
+
+        let token_path = dir.path().join("install.token");
+        let token = load_or_create_install_token(&token_path).unwrap();
+        assert!(!token.is_empty());
+        assert!(token == load_or_create_install_token(&token_path).unwrap());
+        #[cfg(unix)]
+        for file in [path, token_path] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_are_not_replaced_if_empty_or_unwritable() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, "").unwrap();
+        assert!(load_or_create_install_token(&empty).is_err());
+        assert!(load_or_create_master_key(&empty).is_err());
+        assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+        let missing = dir.path().join("not-mounted/secret");
+        assert!(load_or_create_install_token(&missing).is_err());
+        let (key, source) = load_or_create_master_key(&missing).unwrap();
+        assert!(key.is_none());
+        assert!(matches!(source, KeySource::Missing));
+    }
+
+    #[test]
+    fn config_debug_excludes_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::tests_support::test_config(&dir);
+        config.db_dsn = "private-database-address".into();
+        let log = format!("{config:?}");
+        assert!(!log.contains(&config.install_token));
+        assert!(!log.contains(&config.db_dsn));
+        assert!(!log.contains(&config.master_key.unwrap().to_hex()));
+    }
+
+    #[tokio::test]
+    async fn an_uninstalled_site_requires_a_usable_install_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::tests_support::test_config(&dir);
+        config.install_token.clear();
+        let result = crate::AppState::bootstrap(config).await;
+        assert!(
+            matches!(result, Err(AppError::Config(message)) if message.contains("PIXORA_INSTALL_TOKEN"))
+        );
+    }
 
     #[test]
     fn key_source_descriptions_are_honest() {

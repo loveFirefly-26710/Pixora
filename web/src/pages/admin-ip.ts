@@ -141,7 +141,7 @@ function view(reload: () => void, data: IpAdmin): Node[] {
   };
 
   return [
-    pageHead("IP 黑名单", "封掉恶意来源。支持单个 IP 和 CIDR 网段，命中后按配置的范围拦截。"),
+    pageHead("IP 黑名单", "添加单个 IP 或 CIDR 网段，并选择需要限制的访问范围。"),
     h("div.row", { style: { marginBottom: "14px" } }, addRuleCard(reload), policyCard(reload, policy)),
     rulesCard(reload, data),
     h(

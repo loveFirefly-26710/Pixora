@@ -5,8 +5,7 @@
 //! 映射关系在数据库里，不在 URL 结构里。
 //!
 //! 几个响应头是刻意的：
-//!   - `Cache-Control: public, max-age=31536000, immutable`：内容是哈希寻址的，
-//!     同一路径的内容永不变化，缓存一年没有任何风险。
+//!   - 公开图片每次复用前校验权限，私有图片和下载响应不允许缓存。
 //!   - `ETag`: 就是 sha256，让客户端能走条件请求。
 //!   - `X-Content-Type-Options: nosniff`：防止浏览器把 SVG 当脚本解析。
 //!   - SVG 额外加 `Content-Security-Policy: sandbox`：入库时已经剥离了脚本与
@@ -60,7 +59,8 @@ async fn direct_inner(
     let expected = site.upload_prefix.trim_matches('/');
     let actual = prefix.trim_matches('/');
     let prefix_ok = actual == expected || actual == "images" || actual == "i" || actual == "p";
-    if !prefix_ok {
+    if !prefix_ok && !state.settings.raw("site.prefix_history").await?
+        .unwrap_or_default().split(',').any(|p| !p.is_empty() && p == actual) {
         return Err(AppError::not_found("图片"));
     }
 
@@ -80,47 +80,30 @@ async fn direct_inner(
     let want_thumb = params.contains_key("thumb");
     let want_download = params.contains_key("download");
 
-    // 原图那一份实体：URL 里的哈希与扩展名讲的就是它
-    let original = state
-        .repo
-        .find_blob_by_sha(&hash, storage_kind::ORIGINAL)
-        .await?;
-    // 缩略图是另一份实体（自己算哈希）。`?thumb=1` 的意思是「这张图片的缩略图」，
-    // 所以要顺着图片行去找它——用 URL 里那个原图哈希去 thumb 里查是查不到的。
-    // 没有缩略图就回落到原图：列表页靠这个不做额外判断
+    let original = state.repo.find_blob_by_sha(&hash, storage_kind::ORIGINAL).await?
+        .ok_or_else(|| AppError::not_found("图片"))?;
+    if ext.is_empty() || pixora_core::media::normalize_ext(ext) != pixora_core::media::normalize_ext(&original.ext) {
+        return Err(AppError::not_found("图片"));
+    }
+
+    // URL 里的哈希指向原图。先验证它的可见性，再选择同一权限范围的缩略图。
+    let private = !is_publicly_referenced(&state, original.id).await?;
+    let viewer = if private || want_download {
+        session_user(&state, &headers).await
+    } else {
+        None
+    };
+    if private && !references_blob(&state, viewer.as_ref(), original.id).await? {
+        return Err(AppError::not_found("图片"));
+    }
     let thumb = if want_thumb {
-        state.repo.find_thumb_blob_for_original(&hash).await?
+        let allowed = if private { viewer.as_ref() } else { None };
+        state.repo.find_thumb_blob_for_original(original.id, allowed).await?
     } else {
         None
     };
     let is_thumb = thumb.is_some();
-    let Some(blob) = thumb.or(original.clone()) else {
-        return Err(AppError::not_found("图片"));
-    };
-
-    // 扩展名要和「URL 指向的那份文件」一致，防止有人用伪造扩展名探测任意键。
-    // 比对的是原图的扩展名：缩略图存成 webp 是内部编码，不该出现在 URL 里
-    if !ext.is_empty() {
-        let expected = original
-            .as_ref()
-            .map(|item| item.ext.as_str())
-            .unwrap_or(blob.ext.as_str());
-        if pixora_core::media::normalize_ext(ext) != pixora_core::media::normalize_ext(expected) {
-            return Err(AppError::not_found("图片"));
-        }
-    }
-
-    // 会话只解析一次：隐私判定、下载限流、下载文件名都要用它
-    let viewer = session_user(&state, &headers).await;
-
-    // 私有图片：直链本身不可枚举，但拿到链接的人不该因此看到私有内容。
-    // 这里按「谁在请求」放行——相册页里那些 <img> 用的正是这条直链，
-    // 一律拒绝会让私有相册的缩略图全变成碎图标（实测就是这样）。
-    // 放行条件：这个实体还挂着公开引用，或者请求者本人（含管理员）就引用着它。
-    let private = !is_publicly_referenced(&state, blob.id).await?;
-    if private && !references_blob(&state, viewer.as_ref(), blob.id).await? {
-        return Err(AppError::not_found("图片"));
-    }
+    let blob = thumb.as_ref().unwrap_or(&original);
 
     // 下载限流：只算「下载」（带 `?download=1`）。页面里的 <img> 走同一条直链
     // 但不带这个参数——把它也计进去的话，打开一次广场就把额度耗光了
@@ -136,10 +119,10 @@ async fn direct_inner(
 
     let is_svg = blob.mime_type == "image/svg+xml";
     // 下载时给的文件名：`{短哈希}.jpg` 这样的真图片文件，不再是 `.img`。
-    // 本人与管理员能拿到上传时的原始文件名，其他人只给哈希——原始名常带
+    // 本人能拿到上传时的原始文件名，其他人只给哈希——原始名常带
     // 「IMG_20240312_身份证」这类信息，不该顺手递给广场上的人
     let download_name = if want_download {
-        download_file_name(&state, &blob, &original, viewer.as_ref()).await
+        download_file_name(&state, blob, &original, viewer.as_ref()).await
     } else {
         None
     };
@@ -154,6 +137,7 @@ async fn direct_inner(
             response
                 .headers_mut()
                 .insert(header::ETAG, etag_header(&blob.sha256));
+            response.headers_mut().insert(header::CACHE_CONTROL, image_cache(!private, want_download));
             return Ok(response);
         }
     }
@@ -173,6 +157,7 @@ async fn direct_inner(
                     path.to_string_lossy().trim_start_matches('/')
                 );
                 if let Ok(value) = HeaderValue::from_str(&target) {
+                    state.traffic.delegated();
                     response.headers_mut().insert("X-Accel-Redirect", value);
                 }
                 apply_headers(
@@ -202,7 +187,10 @@ async fn direct_inner(
             tracing::debug!(error = %err, "下载计数失败");
         }
     }
-    let stream = pixora_storage::local::into_stream(reader);
+    use futures_util::TryStreamExt;
+    use pixora_core::traffic::Kind;
+    let mut meter = state.traffic.transfer(if is_thumb { Kind::Thumbnail } else { Kind::Original });
+    let stream = pixora_storage::local::into_stream(reader).inspect_ok(move |part| meter.add(part.len()));
     let mut response = Response::builder()
         .status(StatusCode::OK)
         .body(Body::from_stream(stream))
@@ -217,7 +205,6 @@ async fn direct_inner(
         !private,
         download_name.as_deref(),
     );
-    let _ = is_thumb;
     Ok(response)
 }
 
@@ -234,7 +221,7 @@ async fn direct_inner(
 ///   3. 来源主机与站点 `base_url` 的主机一致 → 放行（有 CDN/反向代理时常见）。
 ///   4. 来源主机命中白名单（含子域）→ 放行。
 ///   5. 其余一律 403。
-async fn ensure_hotlink_allowed(state: &AppState, headers: &HeaderMap) -> pixora_core::Result<()> {
+pub(crate) async fn ensure_hotlink_allowed(state: &AppState, headers: &HeaderMap) -> pixora_core::Result<()> {
     let settings = state.settings.hotlink().await?;
     if !settings.enabled {
         return Ok(());
@@ -348,27 +335,12 @@ fn host_matches(host: &str, allowed: &str) -> bool {
 ///
 /// 一张物理文件可能被多人引用：只要有一处是公开的，直链就应当放行；
 /// 全都被私有引用时才算私有。这正是「删一份不误伤另一份」的另一面。
-///
-/// 缩略图要单独看：它自己的 id 不在 `images.blob_id` 上，而在 `thumb_blob_id` 上。
-/// 只查 `blob_id` 的话缩略图的引用集永远为空，会被当成私有——所有缩略图都会 404。
 async fn is_publicly_referenced(state: &AppState, blob_id: i64) -> pixora_core::Result<bool> {
-    let rows = state
-        .repo
-        .db()
-        .fetch_all(
-            "SELECT visibility FROM images               WHERE (blob_id = ? OR thumb_blob_id = ?) AND deleted_at IS NULL",
-            pixora_repo::Args::new().int(blob_id).int(blob_id),
-        )
-        .await?;
-    for row in rows {
-        if pixora_repo::model::get_str(&row, "visibility")?
-            == pixora_repo::model::visibility::PUBLIC
-        {
-            return Ok(true);
-        }
-    }
-    // 没有任何公开引用（包括「一条引用都没有」）都算私有：直链不发。
-    Ok(false)
+    let hit = state.repo.db().fetch_optional(
+        "SELECT 1 AS hit FROM images WHERE blob_id = ? AND visibility = 'public' AND deleted_at IS NULL LIMIT 1",
+        pixora_repo::Args::new().int(blob_id),
+    ).await?;
+    Ok(hit.is_some())
 }
 
 /// 直链请求者是谁（只看会话 Cookie）。
@@ -407,10 +379,9 @@ async fn references_blob(
         .repo
         .db()
         .fetch_optional(
-            "SELECT 1 AS hit FROM images WHERE owner_id = ? AND (blob_id = ? OR thumb_blob_id = ?)",
+            "SELECT 1 AS hit FROM images WHERE owner_id = ? AND blob_id = ? LIMIT 1",
             pixora_repo::Args::new()
                 .int(user.id)
-                .int(blob_id)
                 .int(blob_id),
         )
         .await?;
@@ -463,26 +434,22 @@ async fn download_limits(
 /// 下载时的文件名。
 ///
 /// 扩展名取原图那一份（URL 里的 ext 也是它的），保证落盘的是一个真正的图片文件：
-/// 以前这里发的是 `{哈希}.img`，文件管理器不认、双击打不开。本人与管理员另外
+/// 以前这里发的是 `{哈希}.img`，文件管理器不认、双击打不开。本人另外
 /// 拿到上传时的原始文件名；原始名可能带个人信息，对外只给哈希。
 async fn download_file_name(
     state: &AppState,
     blob: &pixora_repo::model::Blob,
-    original: &Option<pixora_repo::model::Blob>,
+    original: &pixora_repo::model::Blob,
     viewer: Option<&pixora_repo::model::User>,
 ) -> Option<String> {
-    let ext = original
-        .as_ref()
-        .map(|item| item.ext.as_str())
-        .unwrap_or(blob.ext.as_str());
+    let ext = original.ext.as_str();
     let ext = if ext.is_empty() { "img" } else { ext };
     let short = &blob.sha256[..16.min(blob.sha256.len())];
 
     if let Some(user) = viewer {
-        let source = original.as_ref().unwrap_or(blob);
         let found = state
             .repo
-            .find_live_image_for_download(source.id, Some(user.id))
+            .find_live_image_for_download(original.id, user.id)
             .await
             .ok()
             .flatten();
@@ -518,7 +485,16 @@ fn sanitize_file_name(raw: &str, ext: &str) -> Option<String> {
     Some(name)
 }
 
-fn apply_headers(
+fn image_cache(public: bool, download: bool) -> HeaderValue {
+    // 内容哈希固定，但可见性会变。下载文件名还可能随账号不同。
+    HeaderValue::from_static(if public && !download {
+        "public, no-cache, must-revalidate"
+    } else {
+        "private, no-store"
+    })
+}
+
+pub(crate) fn apply_headers(
     response: &mut Response,
     mime: &str,
     sha256: &str,
@@ -532,16 +508,7 @@ fn apply_headers(
     if let Ok(value) = HeaderValue::from_str(mime) {
         headers.insert(header::CONTENT_TYPE, value);
     }
-    // 公开图片可以放心长缓存（内容寻址，同一路径内容永不变）；私有图片只能
-    // private 缓存——写 public 会让共享代理把它缓存下来发给别人。
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(if public {
-            "public, max-age=31536000, immutable"
-        } else {
-            "private, max-age=300"
-        }),
-    );
+    headers.insert(header::CACHE_CONTROL, image_cache(public, download));
     headers.insert(header::ETAG, etag_header(sha256));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,

@@ -25,8 +25,8 @@
 {$PIXORA_DOMAIN} {
 	encode zstd gzip
 
-	# 上传与 API：体积上限略大于应用的单文件上限（默认 20MiB）
-	@upload path /api/v1/upload /upload /api/v1/blobs/exists
+	# 上传与 API：代理限制整个请求，单文件上限由应用控制
+	@upload path /api/v2/me/images /api/v1/upload /api/v1/upload/batch /upload /api/v1/blobs/exists
 	handle @upload {
 		request_body {
 			max_size 1GB
@@ -40,11 +40,10 @@
 		}
 	}
 
-	# 直链与静态资源：给长缓存，交给浏览器。应用已经设了
-	# immutable 的 Cache-Control，这里不重复覆盖。
-	@assets path /main.js /main.css /favicon.svg /manifest.webmanifest /workers/*
+	# 固定入口每次校验。带哈希的 /chunks/ 由应用返回长期缓存头。
+	@assets path /theme-init.js /main.js /main.css /firefly.webp /favicon.svg /manifest.webmanifest /workers/*
 	handle @assets {
-		header Cache-Control "public, max-age=3600"
+		header Cache-Control "public, no-cache"
 		reverse_proxy pixora:8080
 	}
 
@@ -63,8 +62,5 @@
 		-Server
 	}
 
-	log {
-		output stdout
-		format console
-	}
+	# 默认不记录逐条访问日志，避免将分享、导入链接及查询参数写入日志。
 }

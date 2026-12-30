@@ -15,9 +15,28 @@
 
 set -euo pipefail
 
+umask 077
 PORT="${1:-18080}"
+if [[ ! "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || ((PORT > 65535)); then
+    printf '端口必须是 1 至 65535 的整数。\n' >&2
+    exit 2
+fi
+# 只接受测试程序路径，运行设置不能从当前终端或生产实例继承。
+BIN="${PIXORA_TEST_BIN:-}"
+for name in "${!PIXORA_@}"; do unset "$name"; done
+if [[ -z "$BIN" ]]; then
+    cargo build --locked -p pixora-server --quiet
+    BIN="${CARGO_TARGET_DIR:-target}/debug/pixora"
+fi
+[[ -x "$BIN" ]] || { printf '未找到 Pixora 测试程序。\n' >&2; exit 2; }
 BASE="http://127.0.0.1:${PORT}"
-WORK="$(mktemp -d)"
+TEMP_ROOT="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
+WORK="$(mktemp -d "${TEMP_ROOT%/}/pixora-smoke.XXXXXXXXXX")"
+if command -v cygpath >/dev/null 2>&1; then
+    TEMP_ROOT="$(cygpath -m "$TEMP_ROOT")"
+    WORK="$(cygpath -m "$WORK")"
+fi
+readonly TEMP_ROOT WORK
 DATA_DIR="${WORK}/data"
 DB="${WORK}/pixora.db"
 LOG="${WORK}/server.log"
@@ -29,7 +48,9 @@ cleanup() {
         kill "${SERVER_PID}" 2>/dev/null || true
         wait "${SERVER_PID}" 2>/dev/null || true
     fi
-    rm -rf "${WORK}"
+    if [[ "${WORK%/*}" == "${TEMP_ROOT%/}" && "${WORK##*/}" =~ ^pixora-smoke\.[A-Za-z0-9]{10}$ && ! -L "$WORK" ]]; then
+        rm -rf -- "$WORK"
+    fi
 }
 trap cleanup EXIT
 
@@ -58,8 +79,7 @@ step() { printf '\n\033[1;34m== %s\033[0m\n' "$1"; }
 ok() { printf '  \033[32m✓\033[0m %s\n' "$1"; }
 fail() {
     printf '  \033[31m✗ %s\033[0m\n' "$1"
-    echo "--- 服务端日志尾部 ---"
-    tail -40 "${LOG}" || true
+    # 日志可能包含安装口令、分享地址等。保留用例名，避免输出原文。
     exit 1
 }
 
@@ -69,9 +89,7 @@ expect_json() {
     local actual
     actual="$(printf '%s' "${json}" | python -c "import json,sys;d=json.load(sys.stdin);print(${expr})" 2>/dev/null || echo "__parse_error__")"
     if [[ "${actual}" != "${expected}" ]]; then
-        printf '  响应原文：%s
-' "${json}"
-        fail "${label}：期望 ${expected}，实际 ${actual}"
+        fail "${label}（响应字段与预期不符）"
     fi
     ok "${label}"
 }
@@ -96,7 +114,7 @@ PIXORA_BIND="127.0.0.1:${PORT}" \
 PIXORA_BASE_URL="${BASE}" \
 PIXORA_SECURE_COOKIES=false \
 RUST_LOG=info \
-    cargo run -p pixora-server --quiet >"${LOG}" 2>&1 &
+    "${BIN}" >"${LOG}" 2>&1 &
 SERVER_PID=$!
 
 for _ in $(seq 1 60); do
@@ -107,6 +125,7 @@ for _ in $(seq 1 60); do
     sleep 1
 done
 curl -sf "${BASE}/healthz" >/dev/null || fail "健康检查超时"
+[[ -s "${DATA_DIR}/install.token" ]] || fail "未找到本次启动的安装口令，请检查端口占用"
 ok "服务已就绪 ${BASE}"
 
 step "静态资源与前端回落"
@@ -137,6 +156,10 @@ NO_TOKEN_CODE="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}/api/v1/install/
 [[ "${NO_TOKEN_CODE}" == "403" ]] || fail "安装状态未要求安装口令（${NO_TOKEN_CODE}）"
 ok "安装接口要求安装口令"
 INSTALL_TOKEN="$(cat "${DATA_DIR}/install.token")"
+if grep -Fq -- "${INSTALL_TOKEN}" "${LOG}"; then
+    fail "启动日志包含安装口令"
+fi
+ok "启动日志未包含安装口令"
 INSTALL_AUTH=(-H "X-Install-Token: ${INSTALL_TOKEN}")
 STATUS="$(curl -s "${INSTALL_AUTH[@]}" "${BASE}/api/v1/install/status")"
 expect_json "${STATUS}" "d['data']['installed']" "False" "未安装状态"
@@ -288,11 +311,11 @@ DIRECT_CODE="$(curl -s -o /dev/null -w '%{http_code}' "${BASE}${URL_PATH}")"
 ok "直链返回 200"
 
 HEADERS="$(curl -s -D - -o /dev/null "${BASE}${URL_PATH}")"
-printf '%s' "${HEADERS}" | grep -qi "cache-control: public, max-age=31536000, immutable" \
-    || fail "直链缺少 immutable 缓存头"
+printf '%s' "${HEADERS}" | grep -qi "cache-control: public, no-cache, must-revalidate" \
+    || fail "公开直链缺少缓存重验证要求"
 printf '%s' "${HEADERS}" | grep -qi "x-content-type-options: nosniff" || fail "直链缺少 nosniff"
 printf '%s' "${HEADERS}" | grep -qi "etag: \"${HASH}\"" || fail "直链 ETag 不等于内容哈希"
-ok "直链响应头正确（immutable / nosniff / ETag）"
+ok "直链响应头正确（重验证 / nosniff / ETag）"
 
 BODY_HASH="$(curl -s "${BASE}${URL_PATH}" | python -c "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())")"
 [[ "${BODY_HASH}" == "${HASH}" ]] || fail "直链返回的字节与原文件不一致"

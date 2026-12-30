@@ -81,6 +81,11 @@ pub trait StorageDriver: Send + Sync {
         self.name().to_string()
     }
 
+    /// Ensure an application-owned collection exists on hierarchical storage.
+    async fn prepare_collection(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
     async fn put(
         &self,
         key: &str,

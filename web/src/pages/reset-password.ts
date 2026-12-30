@@ -69,18 +69,12 @@ export async function render(ctx: PageContext): Promise<void> {
     sendButton.disabled = true;
     sendButton.textContent = "发送中…";
     try {
-      const payload = await request<{ resend_after: number; debug_code?: string }>(
+      const payload = await request<{ resend_after: number }>(
         "/auth/password/code",
         { json: { email } },
       );
       startCooldown(payload.resend_after || 60);
-      if (payload.debug_code) {
-        codeInput.value = payload.debug_code;
-        showInfo("未配置 SMTP，验证码已填入（开发环境）。");
-      } else {
-        // 刻意不确认「该邮箱已注册」——这是防账号探测的基本要求
-        showInfo("如果该邮箱已注册，验证码已发出，10 分钟内有效。");
-      }
+      showInfo("如果该邮箱已注册，验证码已发出，10 分钟内有效。");
       codeInput.focus();
     } catch (err) {
       sendButton.disabled = false;

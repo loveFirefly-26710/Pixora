@@ -40,6 +40,10 @@ jobs:
         working-directory: web
         run: npx tsc --noEmit
 
+      - name: 前端流程回归
+        working-directory: web
+        run: npm test
+
       - name: 构建产物
         working-directory: web
         run: npm run build
@@ -68,10 +72,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: 单元与集成测试
-        run: cargo test --workspace
+        env:
+          PIXORA_TEST_DB_DSN: sqlite://temporary.db
+        run: cargo test --locked --workspace
 
       - name: 构建服务端
-        run: cargo build -p pixora-server
+        run: cargo build --locked -p pixora-server
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: 广场真实滚动与自动漫游回归
+        timeout-minutes: 8
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          if ! command -v google-chrome >/dev/null; then
+            ./node_modules/.bin/playwright-core install chromium --only-shell
+            export PIXORA_TEST_BROWSER=chromium
+          fi
+          npm run test:plaza
 
       # 冒烟脚本用 `python` 这个命令名（Windows 上它叫 python，非 python3）
       - name: 备好 python 命令
@@ -89,15 +112,19 @@ jobs:
           PIXORA_BIND=127.0.0.1:8099 \
           PIXORA_BASE_URL=http://127.0.0.1:8099 \
           ./target/debug/pixora > target/smoke/server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          # 服务日志里可能含有安装口令。只报告进程状态、健康检查与失败步骤。
           for _ in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:8099/healthz > /dev/null; then break; fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+              echo "::error::Pixora 测试服务提前退出"
+              exit 1
+            fi
+            if curl -fs --max-time 2 http://127.0.0.1:8099/healthz > /dev/null; then break; fi
             sleep 1
           done
+          curl -fsS --max-time 2 http://127.0.0.1:8099/healthz > /dev/null
           bash scripts/smoke-new.sh
-
-      - name: 失败时贴出服务端日志
-        if: failure()
-        run: tail -100 target/smoke/server.log
 
   windows:
     name: Windows（能编过）

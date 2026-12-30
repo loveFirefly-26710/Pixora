@@ -328,6 +328,8 @@ impl User {
 /// 用户管理列表用的精简行，附带图片数量。
 #[derive(Debug, Clone)]
 pub struct UserSummary {
+    pub nickname: String,
+    pub group_id: Option<i64>,
     pub id: i64,
     pub uid: String,
     pub email: String,
@@ -348,6 +350,8 @@ pub struct UserSummary {
 impl UserSummary {
     pub fn from_row(row: &AnyRow) -> Result<Self> {
         Ok(Self {
+            nickname: get_str(row,"nickname")?,
+            group_id: get_opt_i64(row, "group_id")?,
             id: get_i64(row, "id")?,
             uid: get_str(row, "uid")?,
             email: get_str(row, "email")?,
@@ -502,6 +506,7 @@ impl Session {
 /// 管理端会话记录：会话本身 + 归属账号。
 #[derive(Debug, Clone)]
 pub struct SessionRecord {
+    pub nickname:String,
     pub id: i64,
     pub user_id: i64,
     pub uid: String,
@@ -521,7 +526,7 @@ pub struct SessionRecord {
 
 impl SessionRecord {
     pub const COLUMNS: &'static str =
-        "s.id, s.user_id, u.uid, u.email, s.device, s.label, s.ip, s.user_agent, \
+        "s.id, s.user_id, u.nickname, u.uid, u.email, s.device, s.label, s.ip, s.user_agent, \
          s.created_at, s.last_seen_at, s.expires_at, s.revoked_at, s.deleted_at, s.deleted_by";
 
     pub fn from_row(row: &AnyRow) -> Result<Self> {
@@ -529,6 +534,7 @@ impl SessionRecord {
             id: get_i64(row, "id")?,
             user_id: get_i64(row, "user_id")?,
             uid: get_str(row, "uid")?,
+            nickname:get_str(row,"nickname")?,
             email: get_str(row, "email")?,
             device: get_opt_str(row, "device")?,
             label: get_opt_str(row, "label")?,
@@ -609,6 +615,7 @@ impl EmailVerification {
 
 #[derive(Debug, Clone)]
 pub struct Album {
+    pub parent_id: Option<i64>,
     pub id: i64,
     pub owner_id: i64,
     pub name: String,
@@ -625,7 +632,7 @@ pub struct Album {
 }
 
 impl Album {
-    pub const COLUMNS: &'static str = "id, owner_id, name, slug, description, visibility, \
+    pub const COLUMNS: &'static str = "id, owner_id, parent_id, name, slug, description, visibility, \
          cover_blob_id, image_count, sort_order, created_at, updated_at, deleted_at";
 
     pub fn from_row(row: &AnyRow) -> Result<Self> {
@@ -633,6 +640,7 @@ impl Album {
             id: get_i64(row, "id")?,
             owner_id: get_i64(row, "owner_id")?,
             name: get_str(row, "name")?,
+            parent_id: get_opt_i64(row, "parent_id")?,
             slug: get_str(row, "slug")?,
             description: get_opt_str(row, "description")?,
             visibility: get_str(row, "visibility")?,
@@ -1388,6 +1396,7 @@ pub struct DriverStat {
 /// 按用户拆的占用。回收站与饼图都用这一份结构。
 #[derive(Debug, Clone)]
 pub struct UserStorageStat {
+    pub nickname:String,
     pub user_id: i64,
     pub email: String,
     /// 实体条数（原图 + 缩略图），饼图里当参考，不当「张数」展示

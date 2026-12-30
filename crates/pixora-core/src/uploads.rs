@@ -343,6 +343,10 @@ impl AppState {
 
         // 访客上传只有公开：那个账号登不进来，私有图片传完谁也看不见——
         // 连它自己都进不去，等于白传。所以这里按账号定，不听客户端传了什么
+        let group = self.group_for(user.id).await?;
+        if group.as_ref().is_some_and(|g| !g.policy.allow_upload) {
+            return Err(AppError::forbidden("所在用户组未开放上传"));
+        }
         let mut input = input;
         if crate::guest::is_guest(user) {
             input.visibility = visibility::PUBLIC.to_string();
@@ -423,7 +427,11 @@ impl AppState {
         .await?;
 
         // 配额与限流：都在拿到真实大小之后判
-        crate::quota::ensure_quota_available(self, user, collected.size as i64).await?;
+        let mut effective = user.clone();
+        if let Some(cap) = group.map(|g| g.policy.quota_cap).filter(|cap| *cap > 0) {
+            effective.quota_bytes = effective.quota_bytes.min(cap);
+        }
+        crate::quota::ensure_quota_available(self, &effective, collected.size as i64).await?;
         self.limits
             .check_upload(user, &policy, 1, collected.size as i64)
             .await?;
@@ -656,7 +664,12 @@ impl AppState {
                 size,
                 &input.tags,
             )
-            .await?;
+            .await.map_err(|err| match err {
+                pixora_repo::RepoError::QuotaChanged => AppError::QuotaExceeded {
+                    detail: "可用配额或上传权限已变化，请刷新后重试".into(),
+                },
+                other => other.into(),
+            })?;
 
         // 镜像目录树：文件系统支持硬链接才建，不支持就只维护数据库虚拟树
         if let Some(slug) = album_slug.as_deref() {

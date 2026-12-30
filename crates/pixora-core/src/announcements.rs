@@ -38,8 +38,6 @@ fn normalize_version(version: &str) -> Result<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[tokio::test]
     async fn announcement_reads_are_per_user_and_version() {
         let dir = tempfile::tempdir().expect("临时目录");

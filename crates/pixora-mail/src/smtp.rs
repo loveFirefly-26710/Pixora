@@ -42,12 +42,24 @@ pub enum MailError {
 }
 
 impl MailError {
+    /// SMTP 原始响应可能包含地址、主机信息和投递内容。仅向界面和日志返回固定说明。
+    pub fn safe_message(&self) -> &'static str {
+        match self {
+            Self::Address(_) => "邮件地址无效，请核对收件和发件地址。",
+            Self::Build(_) => "无法生成邮件，请联系管理员检查邮件模板。",
+            Self::Rejected(_) => "收件服务器拒绝了这封邮件，请核对邮箱地址或联系管理员。",
+            Self::Auth(_) => "发信账号认证失败，请联系管理员检查 SMTP 账号和授权码。",
+            Self::Transport(_) => "邮件服务暂时不可用。",
+            Self::NotConfigured(_) => "邮件服务尚未配置，请联系管理员。",
+        }
+    }
+
     /// 这封信还值不值得重试。
     ///
     /// 拒收与认证失败都是一次性的结论：地址不对，发一百次还是不对；
     /// 密码错了也不会自己变对。只有网络、超时、TLS 这类才算「待会儿再试」。
     pub fn is_permanent(&self) -> bool {
-        matches!(self, Self::Rejected(_) | Self::Auth(_))
+        matches!(self, Self::Address(_) | Self::Build(_) | Self::Rejected(_) | Self::Auth(_))
     }
 
     /// 把 lettre 的错误归类。认证失败在 SMTP 里是 5xx 永久错误，

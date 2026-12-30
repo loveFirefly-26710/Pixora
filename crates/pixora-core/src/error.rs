@@ -155,7 +155,33 @@ impl AppError {
         }
     }
 
-    /// 给用户看的中文说明。
+    /// 对外错误保留操作建议。驱动错误可能带查询、文件路径或第三方响应。
+    pub fn client_message(&self) -> String {
+        match self {
+            AppError::Internal(_) => "服务暂时无法完成请求，请稍后重试。".into(),
+            AppError::Repo(_) => "数据读取或保存失败，请稍后重试。".into(),
+            AppError::Storage(StorageError::NotFound(_)) => "文件不存在或已被移除。".into(),
+            AppError::Storage(_) | AppError::StorageUnavailable(_) => {
+                "文件存储暂时不可用，请稍后重试或联系管理员。".into()
+            }
+            AppError::Mail(err) => err.safe_message().into(),
+            AppError::Crypto(_) => "服务无法处理安全凭据，请联系管理员检查密钥配置。".into(),
+            _ => self.message(),
+        }
+    }
+
+    /// 供运维定位故障类型，不记录驱动返回的原文。
+    pub fn fault_category(&self) -> &'static str {
+        match self {
+            AppError::Repo(_) => "database",
+            AppError::Storage(_) | AppError::StorageUnavailable(_) => "storage",
+            AppError::Mail(_) => "mail",
+            AppError::Crypto(_) => "credentials",
+            _ => "application",
+        }
+    }
+
+    /// 内部诊断说明。面向外部用户时使用 client_message。
     pub fn message(&self) -> String {
         match self {
             AppError::Config(message) => format!("服务配置有误：{message}"),
@@ -369,6 +395,23 @@ mod tests {
         let message = error.message();
         assert!(message.contains("30.0 MB"), "{message}");
         assert!(message.contains("20.0 MB"), "{message}");
+    }
+
+    #[test]
+    fn client_messages_do_not_include_driver_details() {
+        let marker = "private-response@example.invalid";
+        for error in [
+            AppError::internal(marker),
+            AppError::StorageUnavailable(marker.into()),
+            AppError::Storage(StorageError::NotFound(marker.into())),
+            AppError::Mail(MailError::Auth(marker.into())),
+            AppError::Mail(MailError::Rejected(marker.into())),
+            AppError::Mail(MailError::Transport(marker.into())),
+        ] {
+            assert!(!error.client_message().contains(marker));
+            assert!(!error.client_message().is_empty());
+        }
+        assert_eq!(AppError::bad_request("请先填写标题").client_message(), "请先填写标题");
     }
 
     #[test]

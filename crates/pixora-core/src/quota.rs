@@ -610,10 +610,10 @@ mod tests {
             accel_prefix: None,
             secure_cookies: false,
             samesite: crate::config::SameSite::Lax,
-            dev_return_codes: false,
             log_level: "error".into(),
         };
         let state = AppState::bootstrap(config).await.expect("装配 AppState");
+        state.settings.set(crate::settings::keys::REGISTER_EMAIL_DOMAINS, "example.com").await.expect("配置注册域名");
         (state, dir)
     }
 

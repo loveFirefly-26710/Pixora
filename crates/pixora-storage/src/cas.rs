@@ -34,21 +34,30 @@ pub fn view_rel_path(uid: &str, album_slug: &str, sha256: &str, ext: &str) -> St
 pub fn sanitize_slug(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
-        let keep = ch.is_alphanumeric() || ch == '-' || ch == '_';
-        if keep {
-            out.push(ch);
-        } else if !ch.is_whitespace() {
-            out.push('_');
+        out.push(if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            ch
         } else {
-            out.push('_');
-        }
+            '_'
+        });
     }
-    let trimmed = out.trim_matches('_').to_string();
+    let trimmed = out.trim_matches('_');
     if trimmed.is_empty() {
-        "album".to_string()
-    } else {
-        trimmed.chars().take(64).collect()
+        return "album".to_string();
     }
+    let slug: String = trimmed.chars().take(64).collect();
+    // 镜像目录可能随备份迁移到 Windows。仅调整新建目录的 slug，保留用户填写的名称。
+    let upper = slug.to_ascii_uppercase();
+    let port = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"));
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || port.is_some_and(|suffix| {
+            matches!(suffix.as_bytes(), [b'0'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
+        })
+    {
+        return format!("album_{slug}");
+    }
+    slug
 }
 
 /// 从存储键里取扩展名，给「按扩展名分类」这类展示用。
@@ -86,6 +95,19 @@ mod tests {
         assert_eq!(sanitize_slug("../../etc/passwd"), "etc_passwd");
         assert_eq!(sanitize_slug("   "), "album");
         assert!(sanitize_slug("..").len() <= 64);
+    }
+
+    #[test]
+    fn new_slugs_are_portable_across_windows_and_linux() {
+        for name in ["NUL", "aux", "PRN", "CoN", "Com1", "LPT9", "com¹", "lpt²"] {
+            let slug = sanitize_slug(name);
+            assert_eq!(slug, format!("album_{name}"));
+            assert_eq!(sanitize_slug(&slug), slug);
+        }
+        for name in ["Computer", "COM10", "COM", "CON_图库", "LPT9a", "旅行"] {
+            assert_eq!(sanitize_slug(name), name);
+        }
+        assert_eq!(sanitize_slug(&"影".repeat(100)).chars().count(), 64);
     }
 
     #[test]

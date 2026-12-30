@@ -1,3 +1,4 @@
+import { logoutNow } from "../ui/shell";
 /**
  * 账号暂停/封禁的整页提示。
  *
@@ -14,7 +15,7 @@ import { copyText, h } from "../core/dom";
 import { formatDateTime } from "../core/format";
 import { navigate, type PageContext } from "../core/router";
 import { getState, setUser } from "../core/state";
-import { toast, toastError } from "../core/toast";
+import { toast } from "../core/toast";
 import { qtip } from "../ui/widgets";
 import type { UserProfile } from "../core/types";
 
@@ -196,7 +197,7 @@ export async function render(ctx: PageContext): Promise<void> {
     h("button.btn", {
       type: "button",
       text: "退出登录",
-      on: { click: () => void doLogout() },
+      on: { click: () => void logoutNow() },
     }),
   );
   card.append(actions);
@@ -275,16 +276,7 @@ export async function render(ctx: PageContext): Promise<void> {
     });
   }
 
-  async function doLogout(): Promise<void> {
-    try {
-      await request("/auth/logout", { method: "POST" });
-    } catch (err) {
-      toastError(err);
-    } finally {
-      setUser(null);
-      navigate("/", { replace: true });
-    }
-  }
+
 
   // 账号恢复正常后这一页应当自动放行，所以进来时顺手刷新一次状态
   if (profile) {

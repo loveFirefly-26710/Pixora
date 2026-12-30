@@ -1,3 +1,6 @@
+import {isAdmin as adminAccount} from "../core/state";
+import {uploadTemplates} from "../core/integrations";
+import {saveFile} from "../core/links";
 /**
  * API Token
  *
@@ -13,8 +16,8 @@ import { copyText, h } from "../core/dom";
 import { formatDate, relativeTime } from "../core/format";
 import { confirmDialog, openModal, promptDialog } from "../core/modal";
 import type { PageContext } from "../core/router";
-import { addons } from "../core/state";
-import { toast, toastError, toastOk, toastWithCode } from "../core/toast";
+import { addons, getState } from "../core/state";
+import { toast, toastError, toastOk } from "../core/toast";
 import type { ApiTokenRow } from "../core/types";
 import {
   badge,
@@ -27,8 +30,6 @@ import {
   textInput,
 } from "../ui/widgets";
 
-/** 本次页面生命周期内新建的 Token 明文，仅用于填充配置片段。 */
-let lastCreatedToken: string | null = null;
 
 /** Token 过期天数的上限：十年。再长不如直接留空用永不过期。 */
 const MAX_TOKEN_DAYS = 3650;
@@ -48,17 +49,21 @@ const EXPIRY_OPTIONS: Array<{ value: string; label: string }> = [
 ];
 
 const SCOPE_OPTIONS: Array<{ key: string; label: string; hint: string }> = [
-  { key: "upload", label: "upload", hint: "上传图片" },
-  { key: "read", label: "read", hint: "读取图片与相册" },
-  { key: "write", label: "write", hint: "修改与删除内容" },
-  { key: "admin", label: "admin", hint: "管理权限，慎用" },
+  { key: "v2:upload", label: "私有上传", hint: "仅上传到自己的图库" },
+  { key: "v2:admin",label:"全站图库管理",hint:"允许指定目标用户，仍需对应操作权限" },
+  { key: "v2:read", label: "读取图库", hint: "读取本人图片、相册和回收站" },
+  { key: "v2:images:write", label: "编辑图片", hint: "修改标题、标签或移动图片" },
+  { key: "v2:albums:write", label: "管理相册", hint: "新建、改名和删除空相册" },
+  { key: "v2:publish", label: "切换公开状态", hint: "公开或隐藏图片" },
+  { key: "v2:trash", label: "移入回收站", hint: "移除自己的图片" },
+  { key: "v2:restore", label: "恢复图片", hint: "从回收站恢复图片" },
 ];
 
 export async function render(ctx: PageContext): Promise<void> {
   const pad = h("div.pad");
   ctx.outlet.append(pad);
   pad.append(
-    pageHead("API Token", "管理用于 API 上传的令牌，以及给 PicGo / PicList 用的配置片段。"),
+    pageHead("API 密钥", "公开接口只读。上传和管理自己的图片、相册时，使用具有相应权限的密钥。"),
   );
 
   const listSlot = h("div", { style: { marginBottom: "14px" } });
@@ -91,12 +96,13 @@ function tokensCard(
   reload: () => void,
   nameInput: HTMLInputElement,
 ): HTMLElement {
+  if (tokens.length === 0 && getState().user?.group?.allow_token === false) return card("已有 Token", h("p.tip",{text:"暂无令牌"}));
   if (tokens.length === 0) {
     return card(
       "已有 Token",
       emptyState(
         "🔑",
-        "还没有创建过 API Token。右边的「新建 Token」用三个字段就能生成一个。",
+        "还没有 API 密钥。为每个应用单独创建密钥，便于按需撤销。",
         h("button.btn.pri.sm", {
           type: "button",
           text: "去创建",
@@ -251,12 +257,12 @@ function revokeButton(token: ApiTokenRow, reload: () => void): HTMLElement {
 /* ------------------------------------------------------------------ */
 
 function newTokenCard(nameInput: HTMLInputElement, reload: () => void): HTMLElement {
-  // 默认给最常用的两个权限：上传 + 读取。多给权限没有好处，少给才安全。
-  const selected = new Set<string>(["upload", "read"]);
+  if (getState().user?.group?.allow_token === false) return card("API 令牌已暂停", h("p.tip",{text:"所在用户组未开放令牌签发和使用。已有令牌仍可撤销。"}));
+  const selected = new Set<string>(["v2:upload"]);
   const chips = h("div.flexline");
-  const chipButtons: HTMLButtonElement[] = [];
 
   for (const scope of SCOPE_OPTIONS) {
+    if(scope.key==="v2:admin"&&!adminAccount())continue;
     const chip = h("button.chip", {
       type: "button",
       class: selected.has(scope.key) ? "on" : "",
@@ -269,7 +275,7 @@ function newTokenCard(nameInput: HTMLInputElement, reload: () => void): HTMLElem
       chip.classList.toggle("on", selected.has(scope.key));
       chip.setAttribute("aria-pressed", String(selected.has(scope.key)));
     });
-    chipButtons.push(chip);
+    chip.setAttribute("aria-pressed", String(selected.has(scope.key)));
     chips.append(chip);
   }
 
@@ -295,6 +301,25 @@ function newTokenCard(nameInput: HTMLInputElement, reload: () => void): HTMLElem
       toastError(new Error(`过期天数要在 1 到 ${MAX_TOKEN_DAYS} 之间`));
       return;
     }
+    const permissions = SCOPE_OPTIONS.filter(scope => selected.has(scope.key));
+    const crossAccount = selected.has("v2:admin");
+    if (crossAccount && permissions.length === 1) {
+      toastError(new Error("请再选择至少一项操作权限，例如读取图库。"));
+      return;
+    }
+    if (crossAccount || days === null) {
+      const accepted = await confirmDialog({
+        title: crossAccount ? "允许跨账号访问图库？" : "创建永不过期的密钥？",
+        message: h("div", null,
+          h("p", {text: name + " · " + (days === null ? "永不过期" : days + " 天有效")}),
+          h("p", {text: "已选权限为" + permissions.map(p => "「" + p.label + "」").join("、") + "。"}),
+          crossAccount ? h("p", {text: "持有密钥的人可对其他用户的图库执行已选操作。仅访问自己的图库时，请取消全站图库管理。"}) : null,
+          days === null ? h("p", {text: "密钥将持续有效，直到你手动撤销。建议为日常使用选择有效期。"}) : null,
+        ),
+        danger: true, confirmText: "确认生成",
+      });
+      if (!accepted || !submit.isConnected) return;
+    }
     submit.disabled = true;
     submit.textContent = "生成中…";
     try {
@@ -302,12 +327,11 @@ function newTokenCard(nameInput: HTMLInputElement, reload: () => void): HTMLElem
         method: "POST",
         json: {
           name,
-          scopes: SCOPE_OPTIONS.filter((scope) => selected.has(scope.key)).map((s) => s.key),
+          scopes: permissions.map(scope => scope.key),
           // 空值表示永不过期；有值就换算成天数交给服务端
           expires_in_days: days,
         },
       });
-      lastCreatedToken = created.token ?? null;
       nameInput.value = "";
       showCreatedToken(created);
       // 列表字段（最后使用、过期时间）由服务端计算，创建后重拉一次才是真值
@@ -329,10 +353,10 @@ function newTokenCard(nameInput: HTMLInputElement, reload: () => void): HTMLElem
       null,
       h("label.f", { text: "过期时间" }),
       expires,
-      h("div.tip", { text: "「永不过期」的 Token 丢了就等于丢了钥匙，长期不用建议选一个挡位。" }),
+      h("div.tip", { text: "建议选用有限期限，过期前为应用更换密钥。" }),
     ),
     submit,
-    h("div.tip", { text: "权限按最小可用给：只上传的客户端不需要 read / write。" }),
+    h("div.tip", { text: "图库令牌仅可调用 /api/v2/me。上传默认私有，展示到外部网站需另行公开。" }),
   );
 }
 
@@ -363,7 +387,7 @@ function showCreatedToken(created: ApiTokenRow): void {
         text: "复制 Token",
         on: {
           click: async () => {
-            if (await copyText(tokenText)) toastWithCode("✓ 已复制 Token", tokenText);
+            if (await copyText(tokenText)) toastOk("已复制 Token");
             else toastError(new Error("复制失败，请手动选中后复制"));
           },
         },
@@ -383,9 +407,9 @@ function showCreatedToken(created: ApiTokenRow): void {
 
 function picgoCard(): HTMLElement {
   const { baseUrl } = addons();
-  const endpoint = `${baseUrl.replace(/\/$/, "")}/api/v1/upload`;
+  const {endpoint,picgo,sharex} = uploadTemplates(baseUrl);
   return card(
-    "PicGo / PicList 配置",
+    "上传工具",
     responsiveTable(
       ["", ""],
       [
@@ -403,17 +427,22 @@ function picgoCard(): HTMLElement {
       { style: { marginTop: "10px" } },
       h("button.btn.pri.sm", {
         type: "button",
-        text: "一键复制全部配置",
+        text: "复制 PicList 参数",
         on: { click: () => void copyConfig(endpoint) },
       }),
     ),
-    lastCreatedToken ? null : h("div.tip", { text: "本次会话新建 Token 后，复制的配置会自动带上它；否则留占位符待填。" }),
+    h("div.flexline",null,
+      h("button.btn.sm",{text:"复制 PicGo 配置 JSON",on:{click:async()=>{
+        if(await copyText(JSON.stringify(picgo,null,2)))toastOk("已复制配置模板");else toastError(new Error("复制失败"));
+      }}}),
+      h("button.btn.sm",{text:"下载 ShareX 模板",on:{click:()=>saveFile("Pixora.sxcu",new Blob([JSON.stringify(sharex,null,2)],{type:"application/json"}))}})),
+    h("div.tip",{text:"仅需 v2:upload 权限。请在客户端替换 <PIXORA_TOKEN>。模板不包含真实令牌，上传结果为私有图片，链接访问仍受可见性限制。"}),
     h("div.tip", { text: "完整端点与参数说明见「API 文档」。" }),
   );
 }
 
 async function copyConfig(endpoint: string): Promise<void> {
-  const tokenLine = lastCreatedToken ?? "<在此填入你的 API Token>";
+  const tokenLine = "<PIXORA_TOKEN>";
   const text = [
     "# Pixora → PicGo / PicList 自定义图床",
     `接口地址：${endpoint}`,

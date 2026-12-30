@@ -4,7 +4,7 @@
 //! 就是弱项（设计稿把它列进风险清单），再加上网络抖动，一次性投递必然丢信——
 //! 而验证码丢了用户就得重新走一遍注册。
 //!
-//! 退避策略：2 分钟起，每次翻倍，最多 6 次（约 2 小时）。超过就标成永久失败，
+//! 首次失败后 2 分钟重试，之后等待 4、8、16、32 分钟，共尝试 6 次。超过后标为永久失败，
 //! 界面上能看到失败原因，管理员也就能知道「是不是 SMTP 配置写错了」。
 
 use std::sync::Arc;
@@ -13,10 +13,7 @@ use chrono::Utc;
 
 use pixora_core::{AppError, AppState};
 
-/// 最多尝试次数。
-const MAX_ATTEMPTS: i32 = 6;
-/// 首次重试的间隔（分钟）。
-const BASE_BACKOFF_MINUTES: i64 = 2;
+use pixora_core::mail::retry_delay_minutes;
 
 /// 投递一批到期邮件，返回成功条数。
 pub async fn pump(state: &Arc<AppState>, limit: i64) -> pixora_core::Result<u64> {
@@ -35,30 +32,22 @@ pub async fn pump(state: &Arc<AppState>, limit: i64) -> pixora_core::Result<u64>
                 sent += 1;
             }
             Err(err) => {
-                let next_attempt = item.attempts + 1;
-                // 收件服务器明确拒收、发信凭据不对：这两种错重发多少次都是同一个
-                // 结果，不能跟网络抖动一起排队——那只会往发信账号里堆退信
-                let permanent = err.is_permanent() || next_attempt >= MAX_ATTEMPTS;
-                let next_at = if permanent {
-                    None
-                } else {
-                    // 指数退避：2、4、8、16、32 分钟
-                    let minutes = BASE_BACKOFF_MINUTES * (1i64 << next_attempt.min(4));
-                    Some(Utc::now() + chrono::Duration::minutes(minutes))
-                };
+                let next_attempt = item.attempts.saturating_add(1);
+                let next_at = retry_delay_minutes(next_attempt, err.is_permanent())
+                    .map(|minutes| Utc::now() + chrono::Duration::minutes(minutes));
+                let permanent = next_at.is_none();
 
                 state
                     .repo
-                    .mark_mail_failed(item.id, &err.message(), next_at, permanent)
+                    .mark_mail_failed(item.id, &err.client_message(), next_at, permanent)
                     .await?;
 
                 if permanent {
                     // 永久失败要显眼：多半是 SMTP 配置或收件地址的问题
                     tracing::error!(
                         mail_id = item.id,
-                        to = %item.to_email,
                         template = %item.template_name,
-                        error = %err,
+                        code = err.code(),
                         attempts = next_attempt,
                         "邮件不再重试，已标记为永久失败"
                     );
@@ -66,7 +55,7 @@ pub async fn pump(state: &Arc<AppState>, limit: i64) -> pixora_core::Result<u64>
                     tracing::warn!(
                         mail_id = item.id,
                         attempts = next_attempt,
-                        error = %err,
+                        code = err.code(),
                         "邮件投递失败，稍后重试"
                     );
                 }
@@ -97,14 +86,13 @@ mod tests {
 
     #[test]
     fn backoff_grows_but_stays_bounded() {
-        let mut previous = 0;
-        for attempt in 0..MAX_ATTEMPTS {
-            let minutes = BASE_BACKOFF_MINUTES * (1i64 << attempt.min(4));
-            assert!(minutes >= previous);
-            assert!(minutes <= 32, "退避上限 32 分钟，别让一封邮件等到明天");
-            previous = minutes;
-        }
-        // 第 6 次就该放弃了
-        assert!(MAX_ATTEMPTS >= 1);
+        let delays: Vec<_> = (1..=6).map(|n| retry_delay_minutes(n, false)).collect();
+        assert_eq!(
+            delays,
+            [Some(2), Some(4), Some(8), Some(16), Some(32), None]
+        );
+        assert_eq!(retry_delay_minutes(1, true), None);
+        assert_eq!(retry_delay_minutes(0, false), None);
+        assert_eq!(retry_delay_minutes(i32::MAX, false), None);
     }
 }

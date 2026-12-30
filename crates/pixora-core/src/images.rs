@@ -59,6 +59,14 @@ impl Viewer {
         matches!(self, Viewer::Anonymous)
     }
 
+    fn require_readable(&self, owner_id: i64, public: bool) -> Result<()> {
+        if public || self.id() == Some(owner_id) || self.is_admin() {
+            Ok(())
+        } else {
+            Err(AppError::not_found("图片"))
+        }
+    }
+
     /// 目标空间的归属者：自己看自己，或管理员指定了别人。
     pub fn target_owner_id(&self, requested_uid: Option<&str>) -> Result<Option<String>> {
         match (self, requested_uid) {
@@ -73,6 +81,8 @@ impl Viewer {
 /// 契约 4.1 的 `ImageItem`。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ImageItemPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
     pub id: i64,
     pub title: Option<String>,
     pub original_name: Option<String>,
@@ -85,8 +95,10 @@ pub struct ImageItemPayload {
     pub height: Option<i32>,
     pub album_id: Option<i64>,
     pub album_name: Option<String>,
-    pub owner_uid: String,
-    pub owner_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_uid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<i64>,
     pub visibility: String,
     pub views: i64,
     pub upload_time: String,
@@ -101,7 +113,8 @@ pub struct ImageItemPayload {
 pub struct ImageDetailPayload {
     #[serde(flatten)]
     pub item: ImageItemPayload,
-    pub storage_driver: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_driver: Option<String>,
     pub created_at: String,
     pub original_filename_visible: bool,
     pub album: Option<AlbumRef>,
@@ -144,6 +157,7 @@ impl BatchAction {
 /// 列表的查询参数（与契约 4.1 的表格对应）。
 #[derive(Debug, Clone, Default)]
 pub struct ListQuery {
+    pub library: pixora_repo::repo::images::LibraryFilter,
     pub uid: Option<String>,
     pub album_id: Option<i64>,
     pub query: Option<String>,
@@ -157,19 +171,47 @@ pub struct ListQuery {
 }
 
 impl AppState {
+    /// V1 的发现入口共用同一开关，文件直链与带凭证的分享独立鉴权。
+    pub async fn plaza_album_scope(&self, signed_in: bool) -> Result<Vec<i64>> {
+        let site = self.settings.site(self.config.base_url.as_deref()).await?;
+        if !site.plaza_public && !signed_in {
+            return Err(AppError::forbidden("站点已关闭广场公开浏览，请登录后查看"));
+        }
+        Ok(site.plaza_album_ids)
+    }
+
     /// 图片列表。
     pub async fn list_images(
         &self,
         viewer: &Viewer,
         q: &ListQuery,
     ) -> Result<Page<ImageItemPayload>> {
+        let allowed = if viewer.is_anonymous() {
+            self.plaza_album_scope(false).await?
+        } else {
+            Vec::new()
+        };
+        self.list_images_in_albums(viewer, q, &allowed).await
+    }
+
+    /// Apply the same plaza allowlist to list, random and single-image queries.
+    pub async fn list_images_in_albums(
+        &self,
+        viewer: &Viewer,
+        q: &ListQuery,
+        album_ids: &[i64],
+    ) -> Result<Page<ImageItemPayload>> {
         let owner_id = self.resolve_owner(viewer, q.uid.as_deref()).await?;
+        if q.library.favorites && (viewer.user().map(|u| u.id) != owner_id || owner_id.is_none()) {
+            return Err(AppError::forbidden("只能筛选本人的收藏"));
+        }
         let request = PageRequest::new(q.page, q.per_page, 24, 100);
 
         let filter = ImageFilter {
             owner_id,
+            library: q.library.clone(),
             album_id: q.album_id,
-            album_ids: None,
+            album_ids: (!album_ids.is_empty()).then(|| album_ids.to_vec()),
             public_only: viewer.is_anonymous(),
             query: q.query.clone(),
             tag: q.tag.clone(),
@@ -184,7 +226,14 @@ impl AppState {
 
         let result = self.repo.list_images(&filter, request).await?;
         let total = result.total;
-        let items = self.shape_items(viewer, result.items).await?;
+        let mut items = self.shape_items(viewer, result.items).await?;
+        if let Some(owner) = owner_id.filter(|id| Some(*id) == viewer.id()) {
+            let ids: Vec<_> = items.iter().map(|item| item.id).collect();
+            let favorites = self.repo.favorite_ids(owner, &ids).await?;
+            for item in &mut items {
+                item.favorite = Some(favorites.contains(&item.id));
+            }
+        }
         Ok(Page::new(items, total, request))
     }
 
@@ -234,19 +283,25 @@ impl AppState {
         Ok(Page::new(items, total, request))
     }
 
+    /// 详情与计数使用同一可见范围。先检查站点开关，关闭时不暴露 id 是否存在。
+    async fn image_scope(&self, viewer: &Viewer) -> Result<Option<Vec<i64>>> {
+        if viewer.is_anonymous() {
+            Ok(Some(self.plaza_album_scope(false).await?))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// 单张详情。公开图片每打开一次就累加浏览量（谁打开的、属主还是访客都算）。
     pub async fn image_detail(&self, viewer: &Viewer, id: i64) -> Result<ImageDetailPayload> {
+        let plaza = self.image_scope(viewer).await?;
         let mut view = self
             .repo
-            .find_image_view(id)
+            .find_active_image_view(id, plaza.as_deref())
             .await?
             .ok_or_else(|| AppError::not_found("图片"))?;
-
-        // 能看的前提：自己的、管理员的、或它是公开的
-        let is_owner = viewer.id() == Some(view.owner_id);
-        if !is_owner && !viewer.is_admin() && !view.is_public() {
-            return Err(AppError::not_found("图片"));
-        }
+        viewer.require_readable(view.owner_id, view.is_public())?;
+        let can_see_private = viewer.id() == Some(view.owner_id) || viewer.is_admin();
 
         // 公开图就算一次浏览：不按「属主 / 访客」过滤——自托管的广场上
         // 站长自己点开也是真实浏览，而唯一用户往往就是站长，过滤掉的话
@@ -254,17 +309,20 @@ impl AppState {
         // 失败不影响返回；成功了就用自增后的真实值，响应里才是准确的数
         if view.is_public() {
             match self.repo.increment_views(id).await {
-                Ok(views) => view.views = views,
+                Ok(Some(views)) => view.views = views,
+                Ok(None) => return Err(AppError::not_found("图片")),
                 Err(err) => tracing::debug!(error = %err, "浏览量累加失败"),
             }
         }
 
-        let item = self.shape_item(viewer, view.clone()).await?;
+        let root = self.direct_root().await;
+        let item = Self::shape_item(viewer, view.clone(), &root);
         let album = match view.album_id {
             Some(album_id) => self
                 .repo
                 .find_album_by_id(album_id)
                 .await?
+                .filter(|album| can_see_private || album.visibility == "public")
                 .map(|album| AlbumRef {
                     id: album.id,
                     name: album.name,
@@ -275,37 +333,38 @@ impl AppState {
         // 同相册的相邻图片，预览浮层的缩略图条要用。
         // 只有属主与管理员能看到同相册的私有图；登录的旁观者不能因为「登录了」
         // 就拿到别人私有图片的 id 与缩略图地址。
-        let can_see_private = viewer.id() == Some(view.owner_id) || viewer.is_admin();
-        let siblings_filter = ImageFilter {
-            owner_id: Some(view.owner_id),
-            album_id: view.album_id,
-            public_only: !can_see_private,
-            ..Default::default()
-        };
-        let siblings = self
-            .repo
-            .list_images(
-                &siblings_filter,
-                PageRequest::new(Some(1), Some(20), 20, 20),
-            )
-            .await?;
         let mut sibling_views: Vec<SiblingRef> = Vec::new();
-        for sibling in siblings.items {
-            sibling_views.push(SiblingRef {
-                id: sibling.id,
-                thumb_url: if sibling.has_thumb() {
-                    Some(self.direct_url(&sibling.sha256, &sibling.ext, true).await)
-                } else {
-                    None
-                },
-            });
+        if can_see_private || album.is_some() {
+            let siblings_filter = ImageFilter {
+                owner_id: Some(view.owner_id),
+                album_id: view.album_id,
+                public_only: !can_see_private,
+                ..Default::default()
+            };
+            let siblings = self
+                .repo
+                .list_images(
+                    &siblings_filter,
+                    PageRequest::new(Some(1), Some(20), 20, 20),
+                )
+                .await?;
+            for sibling in siblings.items {
+                sibling_views.push(SiblingRef {
+                    id: sibling.id,
+                    thumb_url: if sibling.has_thumb() {
+                        Some(Self::image_url(&root, &sibling.sha256, &sibling.ext, true))
+                    } else {
+                        None
+                    },
+                });
+            }
         }
 
         Ok(ImageDetailPayload {
             item,
-            storage_driver: view.storage_driver.clone(),
+            storage_driver: can_see_private.then_some(view.storage_driver),
             created_at: view.upload_time.to_rfc3339(),
-            original_filename_visible: viewer.id() == Some(view.owner_id) || viewer.is_admin(),
+            original_filename_visible: can_see_private,
             album,
             siblings: sibling_views,
         })
@@ -316,21 +375,17 @@ impl AppState {
     /// 广场点击图片时走这里，不再为了拿一个数字去组装整份详情（含相邻缩略图）。
     /// 公开图每次都加一，属主自己看也算；私有图只有属主/管理员能看，但不计数。
     pub async fn record_view(&self, viewer: &Viewer, id: i64) -> Result<i64> {
-        let view = self
+        let plaza = self.image_scope(viewer).await?;
+        let access = self
             .repo
-            .find_image_view(id)
+            .image_access(id, plaza.as_deref())
             .await?
             .ok_or_else(|| AppError::not_found("图片"))?;
-        let is_owner = viewer.id() == Some(view.owner_id);
-        if !is_owner && !viewer.is_admin() && !view.is_public() {
-            return Err(AppError::not_found("图片"));
+        viewer.require_readable(access.owner_id, access.public)?;
+        if !access.public {
+            return Ok(access.views);
         }
-        if view.is_public() {
-            let views = self.repo.increment_views(id).await?;
-            Ok(views)
-        } else {
-            Ok(view.views)
-        }
+        self.repo.increment_views(id).await?.ok_or_else(|| AppError::not_found("图片"))
     }
 
     /// 修改单张：标题、可见性、所属相册、标签。
@@ -345,6 +400,9 @@ impl AppState {
     ) -> Result<()> {
         let image = self.require_touchable(viewer, id).await?;
 
+        if visibility_value.as_deref().is_some_and(|v|v.eq_ignore_ascii_case("public")){
+            self.check_publication(&[id]).await?;
+        }
         if let Some(Some(value)) = &title {
             if value.chars().count() > 255 {
                 return Err(AppError::bad_request("标题不能超过 255 个字符"));
@@ -394,6 +452,17 @@ impl AppState {
     }
 
     /// 批量操作。
+    async fn check_publication(&self,ids:&[i64])->Result<()>{
+        for batch in ids.chunks(400){
+            let marks=vec!["?";batch.len()].join(",");
+            let mut args=pixora_repo::Args::new();
+            for &id in batch{args=args.int(id)}
+            if self.repo.db().exists(&format!("SELECT 1 FROM images WHERE taken_down=1 AND id IN ({marks})"),args).await?{
+                return Err(AppError::forbidden("审核已下架的图片不能重新公开"))
+            }
+        }
+        Ok(())
+    }
     pub async fn batch_images(
         &self,
         viewer: &Viewer,
@@ -482,6 +551,7 @@ impl AppState {
             }
             BatchAction::Visibility => {
                 let value = visibility.ok_or_else(|| AppError::bad_request("缺少可见性"))?;
+                if value.eq_ignore_ascii_case("public"){ self.check_publication(&owned_ids).await?; }
                 let patch = ImagePatch {
                     visibility: Some(value),
                     ..Default::default()
@@ -623,6 +693,9 @@ impl AppState {
         viewer: &Viewer,
         requested_uid: Option<&str>,
     ) -> Result<Option<i64>> {
+        if requested_uid.is_none() {
+            return Ok(viewer.id());
+        }
         let uid = self.resolve_owner_uid(viewer, requested_uid).await?;
         match uid {
             None => Ok(None),
@@ -682,15 +755,102 @@ impl AppState {
     }
 
     /// 逐张删除：软删引用 + 递减计数 + 拆镜像链接 + 写审计。
+    pub async fn schedule_recycling(
+        &self,
+        owner: i64,
+        ids: &[i64],
+        hours: i64,
+    ) -> Result<serde_json::Value> {
+        if !(0..=8760).contains(&hours)
+            || !(1..=100).contains(&ids.len())
+            || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
+        {
+            return Err(AppError::bad_request(
+                "请选择 1–100 张图片和 0–8760 小时，0 表示取消",
+            ));
+        }
+        let at = (hours > 0).then(|| Utc::now().timestamp() + hours * 3600);
+        if !self.repo.schedule_images(owner, ids, at).await? {
+            return Err(AppError::not_found("图片"));
+        }
+        Ok(serde_json::json!({"count":ids.len(),"recycle_at":at}))
+    }
+
+    pub async fn recycling_list(&self, owner: i64) -> Result<Vec<serde_json::Value>> {
+        use pixora_repo::model::{get_i64, get_str};
+        let rows=self.repo.db().fetch_all("SELECT id,original_name,recycle_at FROM images WHERE owner_id=? AND recycle_at IS NOT NULL AND deleted_at IS NULL ORDER BY recycle_at,id",pixora_repo::Args::new().int(owner)).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(serde_json::json!({"id":get_i64(&row,"id")?,"name":get_str(&row,"original_name")?,"recycle_at":get_i64(&row,"recycle_at")?}));
+        }
+        Ok(out)
+    }
+
+    pub async fn recycle_due_images(&self) -> Result<u64> {
+        use pixora_repo::model::get_i64;
+        let rows=self.repo.db().fetch_all("SELECT id,recycle_at FROM images WHERE recycle_at<=? AND deleted_at IS NULL ORDER BY recycle_at,id LIMIT 100",pixora_repo::Args::new().int(Utc::now().timestamp())).await?;
+        let mut count = 0;
+        for row in rows {
+            let id = get_i64(&row, "id")?;
+            let deadline = get_i64(&row, "recycle_at")?;
+            let Some(image) = self.repo.find_image(id).await? else {
+                continue;
+            };
+            let Some(user) = self.repo.find_user_by_id(image.owner_id).await? else {
+                continue;
+            };
+            match self
+                .delete_images_checked(&Viewer::User(user), &[image], Some(deadline))
+                .await
+            {
+                Ok(n) => count += n,
+                Err(e) => tracing::warn!(id,error=%e,"定时回收失败"),
+            }
+        }
+        Ok(count)
+    }
+
     async fn delete_images_inner(&self, viewer: &Viewer, images: &[Image]) -> Result<u64> {
+        self.delete_images_checked(viewer, images, None).await
+    }
+
+    async fn delete_images_checked(
+        &self,
+        viewer: &Viewer,
+        images: &[Image],
+        expected: Option<i64>,
+    ) -> Result<u64> {
+        let mut removed_ids = Vec::new();
         let actor_id = viewer.id();
         let mut removed = 0u64;
+        // 这些图可能被当成壁纸用过：删完要把背景设置里的死链摘掉
+        let mut deleted_files: Vec<String> = Vec::new();
 
         for image in images {
             let Some(blob) = self.repo.find_blob_by_id(image.blob_id).await? else {
                 continue;
             };
             // 镜像链接要拆掉：目录树是给人看的视图，图片删了目录里不该还留着
+            if !self
+                .repo
+                .delete_if_scheduled(
+                    &ImageDeletion {
+                        image_id: image.id,
+                        owner_id: image.owner_id,
+                        album_id: image.album_id,
+                        blob_id: image.blob_id,
+                        thumb_blob_id: image.thumb_blob_id,
+                        size: blob.size,
+                        by_album: false,
+                    },
+                    Utc::now(),
+                    expected,
+                )
+                .await?
+            {
+                continue;
+            }
+            removed_ids.push(image.id);
             let owner = self.repo.find_user_by_id(image.owner_id).await?;
             if let (Some(owner), Some(album_id)) = (owner.as_ref(), image.album_id) {
                 if let Some(album) = self.repo.find_album_by_id(album_id).await? {
@@ -706,32 +866,24 @@ impl AppState {
                 }
             }
 
-            self.repo
-                .delete_image_reference(
-                    &ImageDeletion {
-                        image_id: image.id,
-                        owner_id: image.owner_id,
-                        album_id: image.album_id,
-                        blob_id: image.blob_id,
-                        thumb_blob_id: image.thumb_blob_id,
-                        size: blob.size,
-                        by_album: false,
-                    },
-                    Utc::now(),
-                )
-                .await?;
-
+            deleted_files.push(format!("{}.{}", blob.sha256, blob.ext));
             // 引用计数归零时不在这里删物理文件：交给 GC 统一处理，
             // 免得把「刚上传、引用还没建好」的文件误删
             removed += 1;
+        }
+
+        if !deleted_files.is_empty() {
+            if let Err(err) = self.settings.forget_backgrounds(&deleted_files).await {
+                tracing::warn!(error = %err, "清理背景设置里的失效壁纸失败");
+            }
         }
 
         if removed > 0 {
             // 回收站关着（保留 0 天）时删除就是彻底的：墓碑当场清掉，
             // 否则它们会以「引用计数为 0 但外键还在」的状态一直挂着
             if self.settings.retention_days().await? == 0 {
-                for image in images {
-                    if let Ok(Some(targets)) = self.repo.purge_image_row(image.id).await {
+                for id in removed_ids {
+                    if let Ok(Some(targets)) = self.repo.purge_image_row(id).await {
                         self.reclaim_purged(vec![targets]).await;
                     }
                 }
@@ -1013,29 +1165,23 @@ impl AppState {
         viewer: &Viewer,
         views: Vec<ImageView>,
     ) -> Result<Vec<ImageItemPayload>> {
-        let mut items = Vec::with_capacity(views.len());
-        for view in views {
-            items.push(self.shape_item(viewer, view).await?);
+        if views.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(items)
+        let root = self.direct_root().await;
+        Ok(views.into_iter().map(|view| Self::shape_item(viewer, view, &root)).collect())
     }
 
-    async fn shape_item(&self, viewer: &Viewer, view: ImageView) -> Result<ImageItemPayload> {
-        let url = self.direct_url(&view.sha256, &view.ext, false).await;
-        let thumb_url = if view.has_thumb() {
-            Some(self.direct_url(&view.sha256, &view.ext, true).await)
-        } else {
-            None
-        };
-        Ok(ImageItemPayload {
+    fn shape_item(viewer: &Viewer, view: ImageView, root: &str) -> ImageItemPayload {
+        let url = Self::image_url(root, &view.sha256, &view.ext, false);
+        let has_thumb = view.has_thumb();
+        let thumb_url = has_thumb.then(|| Self::image_url(root, &view.sha256, &view.ext, true));
+        let can_manage = viewer.id() == Some(view.owner_id) || viewer.is_admin();
+        ImageItemPayload {
+            favorite: None,
             id: view.id,
             title: view.title.clone(),
-            // 原始文件名只给属主与管理员：登录了不等于有权看别人上传时的真名/路径
-            original_name: if viewer.id() == Some(view.owner_id) || viewer.is_admin() {
-                Some(view.original_name.clone())
-            } else {
-                None
-            },
+            original_name: can_manage.then(|| view.original_name.clone()),
             short_hash: view.sha256.chars().take(8).collect(),
             sha256: view.sha256.clone(),
             ext: view.ext.clone(),
@@ -1043,18 +1189,18 @@ impl AppState {
             size: view.size,
             width: view.width,
             height: view.height,
-            album_id: view.album_id,
-            album_name: view.album_name.clone(),
-            owner_uid: view.owner_uid.clone(),
-            owner_id: view.owner_id,
+            album_id: view.album_id.filter(|_| can_manage),
+            album_name: view.album_name.filter(|_| can_manage),
+            owner_uid: can_manage.then_some(view.owner_uid),
+            owner_id: can_manage.then_some(view.owner_id),
             visibility: view.visibility.clone(),
             views: view.views,
             upload_time: view.upload_time.to_rfc3339(),
             tags: view.tags.clone(),
-            has_thumb: view.has_thumb(),
+            has_thumb,
             url,
             thumb_url,
-        })
+        }
     }
 
     /// 直链下载用的元信息。

@@ -160,6 +160,12 @@ impl StorageService {
             }
         }
 
+        // Full-site recovery rewrites external objects to local CAS. Keep a
+        // reader even on sites whose only configured backend is remote.
+        if self.registry.resolve(driver_names::LOCAL, None).is_none() {
+            self.registry.register(driver_names::LOCAL.to_owned(), Arc::new(LocalDriver::new(self.local_root())));
+        }
+
         // 默认后端：库里的标记优先，否则退回本地
         match default_key {
             Some(key) => self.registry.set_default(&key),
@@ -349,7 +355,7 @@ impl StorageService {
             let stored = default
                 .put(key, reader, size, mime)
                 .await
-                .map_err(|err| AppError::from(err))?;
+                .map_err(AppError::from)?;
             return Ok((
                 ResolvedDriver {
                     driver: default,
@@ -667,8 +673,8 @@ impl StorageService {
                 }
             }
         }
-        Ok(serde_json::to_string(&serde_json::Value::Object(out))
-            .map_err(|err| AppError::internal(err.to_string()))?)
+        serde_json::to_string(&serde_json::Value::Object(out))
+            .map_err(|err| AppError::internal(err.to_string()))
     }
 
     /// 配置指纹，用来判断两份配置是不是同一个后端。

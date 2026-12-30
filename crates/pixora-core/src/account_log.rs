@@ -118,6 +118,7 @@ pub struct AccountLogRow {
     /// 记录里能读到的邮箱：注册、换邮箱、注销都带着它，
     /// 登录这类没有（那时只在 IP 上留了痕）
     pub email: Option<String>,
+    pub nickname: Option<String>,
     /// 谁做的：`self`（本人）/ `admin` / `system` / `unknown`（操作人账号已注销）
     pub actor_kind: String,
     /// 界面直接显示的一句话
@@ -135,8 +136,10 @@ pub struct AccountLogFilter {
     pub action: Option<String>,
     /// 只看某个账号（UID 精确匹配）
     pub uid: Option<String>,
-    /// 关键词：UID、详情、IP 三处任意命中
+    /// 搜索关键词。时间范围左闭右开。
     pub query: Option<String>,
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    pub until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl AppState {
@@ -172,6 +175,8 @@ impl AppState {
                 &actions,
                 filter.uid.as_deref(),
                 filter.query.as_deref(),
+                filter.since,
+                filter.until,
                 page,
             )
             .await?;
@@ -184,7 +189,10 @@ impl AppState {
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
             .collect();
-        let identities = self.repo.identities_for_ids(&actor_ids).await?;
+        let targets = page.items.iter().filter_map(|row| row.target.as_deref())
+            .filter(|uid| uid.bytes().all(|c| c.is_ascii_digit()))
+            .collect::<std::collections::HashSet<_>>().into_iter().collect::<Vec<_>>();
+        let identities = self.repo.log_identities(&actor_ids, &targets).await?;
 
         let rows = page
             .items
@@ -232,7 +240,7 @@ impl AppState {
 }
 
 /// 把一条审计行翻译成账号历史：补出邮箱、判定「谁做的」。
-fn shape(row: &AuditLog, identities: &std::collections::HashMap<i64, (String, String)>) -> AccountLogRow {
+fn shape(row: &AuditLog, identities: &std::collections::HashMap<i64, (String, String, String)>) -> AccountLogRow {
     let detail = &row.detail;
     let detail_str = |key: &str| -> Option<String> {
         detail
@@ -266,27 +274,34 @@ fn shape(row: &AuditLog, identities: &std::collections::HashMap<i64, (String, St
     } else {
         row.target.clone().or_else(|| {
             if self_initiated {
-                actor.as_ref().map(|(uid, _)| uid.clone())
+                actor.as_ref().map(|(uid, _, _)| uid.clone())
             } else {
                 None
             }
         })
     };
     if email.is_none() && target_uid.is_some() && self_initiated {
-        email = actor.as_ref().map(|(_, mail)| mail.clone());
+        email = actor.as_ref().map(|(_, mail, _)| mail.clone());
     }
 
+    let mut nickname = None;
+    if let Some(target) = &target_uid {
+        if let Some((_, mail, name)) = identities.values().find(|(uid, _, _)| uid == target) {
+            email.get_or_insert_with(|| mail.clone());
+            nickname = Some(name.clone());
+        }
+    }
     let (actor_kind, actor_label) = match (row.actor_id, actor.clone()) {
         // 没有操作人：系统自己做的事（例如内容审核累计违规的自动处置）
         (None, _) => ("system".to_string(), "系统".to_string()),
-        (Some(_), Some((uid, mail))) => {
+        (Some(_), Some((uid, mail, name))) => {
             let is_self = self_initiated || Some(uid.as_str()) == row.target.as_deref();
             if is_self {
-                ("self".to_string(), format!("本人（{mail}）"))
+                ("self".to_string(), format!("本人 {name}（{mail}）"))
             } else {
                 (
                     "admin".to_string(),
-                    format!("管理员 {mail}"),
+                    format!("管理员 {name}（{mail}）"),
                 )
             }
         }
@@ -315,6 +330,7 @@ fn shape(row: &AuditLog, identities: &std::collections::HashMap<i64, (String, St
         target_uid,
         target: row.target.clone(),
         email,
+        nickname,
         actor_kind,
         actor_label,
         actor_id: row.actor_id,
@@ -331,7 +347,7 @@ mod tests {
     #[test]
     fn system_config_rows_do_not_look_like_user_targets() {
         let mut identities = std::collections::HashMap::new();
-        identities.insert(1, ("1000".to_string(), "root@example.com".to_string()));
+        identities.insert(1, ("1000".to_string(), "root@example.com".to_string(), "管理员甲".to_string()));
         let row = AuditLog {
             id: 7,
             actor_id: Some(1),
@@ -349,12 +365,13 @@ mod tests {
         assert!(shaped.target_uid.is_none(), "系统配置的 target 不是用户 UID");
         assert_eq!(shaped.target.as_deref(), Some("settings"));
         assert_eq!(shaped.actor_kind, "admin");
+        assert_eq!(shaped.actor_label, "管理员 管理员甲（root@example.com）");
     }
 
     #[test]
     fn account_management_rows_are_account_info() {
         let mut identities = std::collections::HashMap::new();
-        identities.insert(1, ("1000".to_string(), "root@example.com".to_string()));
+        identities.insert(1, ("1000".to_string(), "root@example.com".to_string(), "管理员甲".to_string()));
         let row = AuditLog {
             id: 8,
             actor_id: Some(1),
@@ -370,6 +387,10 @@ mod tests {
         assert_eq!(shaped.category, "account");
         assert_eq!(shaped.category_label, "账户信息");
         assert_eq!(shaped.target_uid.as_deref(), Some("2001"));
+        identities.insert(2, ("2001".into(), "target@example.com".into(), "星河".into()));
+        let with_target = shape(&row, &identities);
+        assert_eq!(with_target.nickname.as_deref(), Some("星河"));
+        assert_eq!(with_target.email.as_deref(), Some("target@example.com"));
     }
 
     #[test]

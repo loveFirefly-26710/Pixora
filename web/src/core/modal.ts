@@ -33,6 +33,11 @@ export interface ModalHandle {
 
 const openStack: ModalHandle[] = [];
 
+/** 清理旧会话里的确认表单和仅展示一次的凭据，同时释放焦点锁。 */
+export function closeAllModals(): void {
+  for (const modal of [...openStack].reverse()) modal.close();
+}
+
 /**
  * 弹窗里的字符串按纯文本渲染，只把 `<br>` 当换行。
  *
@@ -51,6 +56,8 @@ function textWithBreaks(text: string): HTMLElement {
 }
 
 export function openModal(options: ModalOptions): ModalHandle {
+  // Completed background actions should not obscure the next confirmation.
+  document.querySelectorAll(".toast-host .toast.ok[data-brief]").forEach(el=>el.remove());
   const dismissable = options.dismissable ?? true;
   const previousFocus = document.activeElement as HTMLElement | null;
 
@@ -70,23 +77,22 @@ export function openModal(options: ModalOptions): ModalHandle {
   if (dismissable) {
     head.append(
       h("span", { class: options.headerExtra ? "" : "spacer" }),
-      h("button.btn.sm.gho", { type: "button", text: "✕", "aria-label": "关闭", on: { click: () => close() } }),
+      h("button.btn.sm.gho", { type: "button", text: "✕", title: "关闭（Esc）", "aria-label": "关闭", on: { click: () => close() } }),
     );
   }
 
   const sheetClass = options.wide ? "wide" : options.reading ? "reading" : "";
   const sheet = h("div.sheet", { class: sheetClass }, head, body, footer);
   const mask = h("div.mask");
-  const root = h("div.modal", { role: "dialog", "aria-modal": "true" }, mask, sheet);
+  const root = h("div.modal", { role: "dialog", "aria-modal": "true", "aria-label": options.title }, mask, sheet);
 
   function close(): void {
+    if (!openStack.includes(handle)) return;
     root.remove();
     const index = openStack.indexOf(handle);
     if (index >= 0) openStack.splice(index, 1);
-    if (openStack.length === 0) {
-      document.body.style.overflow = "";
-      document.removeEventListener("keydown", onKey);
-    }
+    document.removeEventListener("keydown", onKey);
+    if (openStack.length === 0) document.body.style.overflow = "";
     options.onClose?.();
     previousFocus?.focus?.();
   }
@@ -100,7 +106,8 @@ export function openModal(options: ModalOptions): ModalHandle {
   }
 
   function onKey(event: KeyboardEvent): void {
-    if (event.key === "Escape" && dismissable) close();
+    if (openStack[openStack.length-1] !== handle) return;
+    if (event.key === "Escape" && dismissable && !event.isComposing) close();
     if (event.key !== "Tab") return;
     // 弹窗内 Tab 循环：焦点不能跑到背后的页面上，读屏与键盘用户才不会迷路
     const items = focusables();
@@ -132,9 +139,9 @@ export function openModal(options: ModalOptions): ModalHandle {
   document.body.appendChild(root);
   // 焦点移进弹窗，键盘用户不至于还停在背后的页面上
   const focusTarget = sheet.querySelector<HTMLElement>(
-    "input, select, textarea, button:not([aria-label='关闭'])",
+    "input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]):not([aria-label='关闭']), a[href]",
   );
-  focusTarget?.focus();
+  (focusTarget ?? sheet.querySelector<HTMLElement>("button"))?.focus({ preventScroll: true });
   return handle;
 }
 
@@ -167,7 +174,7 @@ export function confirmDialog(options: ConfirmOptions): Promise<boolean> {
 
     let input: HTMLInputElement | null = null;
     if (options.requireText) {
-      input = h("input.f", { placeholder: options.requireText, style: { marginTop: "12px" } });
+      input = h("input.f", { "aria-label": "输入确认内容", autocomplete: "off", placeholder: options.requireText, style: { marginTop: "12px" } });
       nodes.push(
         h(
           "div",
@@ -223,6 +230,7 @@ export function promptDialog(options: {
     };
 
     const input = h("input.f", {
+      "aria-label": options.label,
       value: options.value ?? "",
       placeholder: options.placeholder ?? "",
     });
@@ -245,7 +253,7 @@ export function promptDialog(options: {
     });
 
     input.addEventListener("keydown", (event) => {
-      if ((event as KeyboardEvent).key === "Enter") finish(input.value.trim());
+      if (event.key === "Enter" && !event.isComposing) finish(input.value.trim());
     });
     input.focus();
     input.select();

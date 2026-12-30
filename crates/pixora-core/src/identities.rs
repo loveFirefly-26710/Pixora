@@ -124,7 +124,7 @@ pub struct IdentityProfile {
 
 /// 一次授权的结果：拿到会话，还是还要补个邮箱。
 pub enum OAuthOutcome {
-    LoggedIn(IssuedSession),
+    LoggedIn(Box<IssuedSession>),
     /// 缺邮箱：把这张签名令牌交给前端，补完邮箱再回来建号
     NeedEmail(String),
 }
@@ -778,7 +778,7 @@ impl AppState {
                 device.ip.as_deref(),
             )
             .await;
-            return Ok(OAuthOutcome::LoggedIn(issued));
+            return Ok(OAuthOutcome::LoggedIn(Box::new(issued)));
         }
 
         // 没绑过：有已验证邮箱就直接建号，没有就让前端补一个
@@ -796,10 +796,10 @@ impl AppState {
         };
 
         let user = self
-            .create_identity_user(email, &provider_name.to_string(), &profile, device)
+            .create_identity_user(email, provider_name, &profile, device)
             .await?;
         let issued = self.issue_session(&user, device, remember).await?;
-        Ok(OAuthOutcome::LoggedIn(issued))
+        Ok(OAuthOutcome::LoggedIn(Box::new(issued)))
     }
 
     /// 用第三方给的已验证邮箱建号，并把身份挂上去。

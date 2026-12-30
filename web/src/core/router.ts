@@ -11,6 +11,7 @@
 import { getState, isAdmin, isLoggedIn } from "./state";
 
 export interface PageContext {
+  signal: AbortSignal;
   /** 路径参数，如 `/admin/users/:id` 的 `{ id: "4120" }` */
   params: Record<string, string>;
   /** `#/albums?album_id=7` 里的查询参数 */
@@ -112,7 +113,13 @@ function match(segments: string[]): { route: Route; params: Record<string, strin
       const pattern = candidate.segments[index];
       const actual = segments[index];
       if (pattern.startsWith(":")) {
-        params[pattern.slice(1)] = decodeURIComponent(actual);
+        try {
+          params[pattern.slice(1)] = decodeURIComponent(actual);
+        } catch {
+          // Truncated percent-encoded paths from copied links should not break navigation.
+          ok = false;
+          break;
+        }
       } else if (pattern !== actual) {
         ok = false;
         break;
@@ -122,6 +129,8 @@ function match(segments: string[]): { route: Route; params: Record<string, strin
   }
   return null;
 }
+
+let navigation: AbortController | undefined;
 
 async function dispatch(): Promise<void> {
   if (!outlet) return;
@@ -133,11 +142,15 @@ async function dispatch(): Promise<void> {
   // 认不出来的地址（`/images131231` 这类不带 # 的路径、打错的 hash 段）
   // 一律当首页：地址栏收敛成站点根，页面上就是广场。不做 404 页——
   // 用户多半是从别处跟过来或手抄错了一段，把他扔在错误页上没有任何帮助
-  const matched = match(segments) ?? match([]);
-  const unknown = !match(segments);
+  const requested = match(segments);
+  const matched = requested ?? match([]);
+  const unknown = !requested;
   if (unknown || (segments.length === 0 && !queryString)) {
     homeUrl();
   }
+  navigation?.abort();
+  navigation = new AbortController();
+  const { signal } = navigation;
   outlet.replaceChildren();
   onNavigate?.();
 
@@ -171,7 +184,37 @@ async function dispatch(): Promise<void> {
     return;
   }
 
-  await route.handler({ params, query, outlet, path: path ?? "/" });
+  // 每次导航独立挂载。即使上一页的异步调用晚返回，也只能改动已移除的节点。
+  const page = document.createElement("div");
+  page.className = "route-page";
+  outlet.append(page);
+  let loading: HTMLElement | undefined;
+  const timer = window.setTimeout(() => {
+    if (!signal.aborted && !page.hasChildNodes()) {
+      loading = renderLoading();
+      loading.setAttribute("role", "status");
+      loading.setAttribute("aria-label", "正在打开页面");
+      page.before(loading);
+    }
+  }, 180);
+  try {
+    await route.handler({ params, query, outlet: page, path: path ?? "/", signal });
+  } catch {
+    if (signal.aborted) return;
+    const error = document.createElement("div");
+    error.className = "note d";
+    error.setAttribute("role", "alert");
+    error.textContent = "页面暂时无法打开。请检查网络，或刷新以获取最新版本。 ";
+    const retry = document.createElement("button");
+    retry.className = "btn";
+    retry.textContent = "刷新页面";
+    retry.onclick = () => location.reload();
+    error.append(retry);
+    page.replaceChildren(error);
+  } finally {
+    clearTimeout(timer);
+    loading?.remove();
+  }
 }
 
 function renderForbidden(): HTMLElement {
@@ -179,7 +222,7 @@ function renderForbidden(): HTMLElement {
   box.className = "empty";
   box.innerHTML =
     '<div class="big">🔒</div><div>这个页面需要管理员权限。</div>' +
-    '<div class="tip" style="margin-top:8px">如果你想访问自己的空间，去「我的相册」。</div>';
+    '<div class="tip" style="margin-top:8px"><a href="#/workspace">返回我的图片</a></div>';
   return box;
 }
 
@@ -187,7 +230,7 @@ function renderLoading(): HTMLElement {
   const box = document.createElement("div");
   box.className = "pad";
   box.innerHTML =
-    '<div class="grid igrid" style="margin-top:8px">' +
+    '<div class="grid skelgrid" style="margin-top:8px">' +
     Array.from({ length: 8 }, () => '<div class="skel" style="height:150px"></div>').join("") +
     "</div>";
   return box;

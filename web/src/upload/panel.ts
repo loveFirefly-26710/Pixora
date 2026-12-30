@@ -1,3 +1,6 @@
+import {scheduleDialog} from "../pages/scheduled";
+import {albumTree} from "../core/album-tree";
+import { linkDialog } from "../core/links";
 /**
  * 可复用的上传面板。
  *
@@ -9,17 +12,16 @@
  */
 
 import { ApiError, request } from "../core/api";
-import { copyText, h } from "../core/dom";
+import { h } from "../core/dom";
 import { formatBytes, formatDuration, formatNumber, shortHash } from "../core/format";
 import { getState, subscribe as subscribeState } from "../core/state";
-import { toastError, toastRateLimited, toastWithCode } from "../core/toast";
+import { toastError, toastRateLimited } from "../core/toast";
 import type { AlbumList, UploadResult } from "../core/types";
 import { badge, qtip, statCard } from "../ui/widgets";
 import {
   concurrencyCap,
   concurrencyOptions,
   getUploadQueue,
-  setUploadOwnerUid,
   type IncomingFile,
   type QueueItem,
   type QueueStats,
@@ -33,7 +35,7 @@ export async function loadAlbumOptions(
   uid?: string | null,
 ): Promise<Array<{ id: number; name: string; slug: string }>> {
   const data = await request<AlbumList>("/albums", { query: { uid: uid ?? undefined } });
-  return data.albums.map((album) => ({ id: album.id, name: album.name, slug: album.slug }));
+  return albumTree(data.albums).map(({album,path}) => ({ id: album.id, name: path, slug: album.slug }));
 }
 
 export interface UploadPanelOptions {
@@ -89,11 +91,48 @@ function supportedHintNodes(): Node[] {
   return nodes;
 }
 
-/** 预览格最多渲染多少张：1000 张全铺出来会把首屏拖垮，剩下的靠汇总数字表达。 */
-const MAX_PREVIEW = 64;
-/** 明细表最多渲染多少行，理由同上。 */
-const MAX_ROWS = 200;
+/**
+ * 预览格一页放几张。
+ *
+ * 队列可能有几千张，一次全铺出来会把首屏拖垮，所以分页：一页 24 张，
+ * 翻页按钮在预览区下面。以前是硬截断到 64 张，多出来的只能看数字。
+ */
+const PREVIEW_PAGE_SIZE = 24;
+/** 明细表一页多少行，理由同上。 */
+const ROW_PAGE_SIZE = 50;
 const NOTICE_LIMIT = 3;
+
+/**
+ * 翻页条：上一页 / 第几页 / 下一页。
+ *
+ * 只有一页时只留一句「共 N 张」，不摆两个点不动的按钮。
+ */
+function mountPager(
+  host: HTMLElement,
+  total: number,
+  page: number,
+  pages: number,
+  pageSize: number,
+  onPage: (next: number) => void,
+): void {
+  if (pages <= 1) {
+    host.replaceChildren(h("span.qpager-info", { text: `共 ${total} 张` }));
+    return;
+  }
+  const prev = h("button.btn.sm.gho", { type: "button", text: "上一页" });
+  prev.disabled = page <= 1;
+  prev.addEventListener("click", () => onPage(page - 1));
+  const next = h("button.btn.sm.gho", { type: "button", text: "下一页" });
+  next.disabled = page >= pages;
+  next.addEventListener("click", () => onPage(page + 1));
+  const from = (page - 1) * pageSize + 1;
+  const to = Math.min(total, page * pageSize);
+  host.replaceChildren(
+    prev,
+    h("span.qpager-info", { text: `第 ${page} / ${pages} 页 · ${from}–${to}，共 ${total} 张` }),
+    next,
+  );
+}
 
 /** 状态徽标：与队列的七种状态一一对应，文案沿用原型。 */
 function statusBadge(item: QueueItem): HTMLElement {
@@ -198,9 +237,9 @@ export async function collectFiles(dataTransfer: DataTransfer): Promise<Incoming
 }
 
 export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanelHandle {
-  const queue = getUploadQueue();
+  const queue = getUploadQueue(options.ownerUid ?? null);
   // 面板是页面级入口：每次挂载都重设归属，避免上一个用户视图的 uid 留在队列上
-  setUploadOwnerUid(options.ownerUid ?? null);
+
 
   let notices: Array<{ tone: "info" | "ok" | "warn" | "err"; text: string }> = [];
   /** 面板内的提示（预检结果、队列完成等）几秒后自动收起，别一直占着位置。 */
@@ -244,7 +283,7 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
   const dropzone = h("div.dropzone");
   dropzone.append(
     h("div.ph", { style: { width: "46px", height: "46px", borderRadius: "10px", margin: "0 auto 8px" }, text: "＋" }),
-    h("div.drop-title", { style: { fontSize: "13.5px", fontWeight: "600" }, text: "拖拽到此处，或点击选择文件 / 文件夹" }),
+    h("div.drop-title", { style: { fontSize: "13.5px", fontWeight: "600" }, text: "拖入图片或文件夹，也可点击选择文件" }),
     h(
       "div.tip.drop-paste",
       { style: { marginTop: "3px" } },
@@ -315,18 +354,18 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
   const mobileCard = h(
     "div.card.upload-mobile",
     null,
-    h("h4", null, "添加入口 ", h("small", { text: "手机上拖拽不可用，换成三个入口" })),
+    h("h4", null, "添加图片"),
     h(
       "div.mentry-row",
       null,
       mobileEntry("▤", "从相册", "可多选", albumInput),
-      mobileEntry("◉", "拍照", "直接调用相机", cameraInput),
-      mobileEntry("▧", "从文件", "其他 App 里的图", anyFileInput),
+      mobileEntry("◉", "拍照", "打开相机", cameraInput),
+      mobileEntry("▧", "从文件", "浏览设备", anyFileInput),
     ),
     qtip(
       "info",
       null,
-      "系统剪贴板里的图片走「从相册」入口——iOS 与 Android 都会把刚截的图排在相册最前面。",
+      "可多次添加图片，确认预览和上传设置后，点击「开始上传」。",
     ),
   );
 
@@ -334,8 +373,11 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
 
   const previewHead = h("h4");
   const previewGrid = h("div.grid.g8.qgrid");
-  const previewMore = h("div.tip");
+  const previewMore = h("div.qpager");
   const previewCard = h("div.card", null, previewHead, previewGrid, previewMore);
+  // 翻页位置：队列变化时留在原页，但页码越界就夹回来
+  let previewPage = 1;
+  let rowPage = 1;
 
   // ---------- 设置区 ----------
 
@@ -395,7 +437,7 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
             "div.fld.visibility-field",
             { style: { margin: "0" } },
             h("label.f", { text: "可见性" }),
-            h("div.tip", { style: { margin: "0", paddingTop: "10px" }, text: "公开（访客上传只有公开）" }),
+            h("div.tip", { style: { margin: "0", paddingTop: "10px" }, text: "公开（访客上传）" }),
           )
         : h("div.fld.visibility-field", { style: { margin: "0" } }, h("label.f", { text: "可见性" }), visibilitySelect),
       h("div.fld.concurrency-field", { style: { margin: "0" } }, h("label.f", { text: "并发数" }), concurrencySelect),
@@ -412,7 +454,7 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
     albums: Array<{ id: number; name: string; slug: string }>,
     albumId?: number | null,
   ): void => {
-    const desired = albumId != null ? albumId : queue.getSettings().albumId;
+    const desired = !queue.isRunning() && albumId != null ? albumId : queue.getSettings().albumId;
     // 只列真实存在的相册。以前这里还有个「未分类」选项代表「不指定相册」，
     // 它和「默认相册」并排出现时没人分得清该选哪个——现在不指定相册就等于
     // 进默认相册，下拉里也就只留相册本身。
@@ -433,7 +475,7 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
 
     // 页面明确指定了相册，或者我们替用户选定了默认值，都要回写：
     // 只有「用户上次自己选过、而且那张还在」才不回写，免得把他的选择冲掉
-    if (albumId != null || !hasWanted) {
+    if (!queue.isRunning() && (albumId != null || !hasWanted)) {
       queue.setSettings({ albumId: albumSelect.value ? Number(albumSelect.value) : null });
     }
   };
@@ -487,24 +529,16 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
     queue.setSettings({ concurrency: concurrencyValue() });
   });
 
-  let hasStarted = false;
-  startBtn.addEventListener("click", () => {
-    // 已点过「开始上传」且全部处理完：按钮变成「重新上传」，清空清单后重新选文件
-    if (hasStarted) {
-      if (queue.stats().waiting > 0) return;
-      queue.clearAll();
-      hasStarted = false;
-      fileInput.value = "";
-      fileInput.click();
-      return;
-    }
-    if (queue.isRunning() && queue.isPaused()) {
-      queue.resume();
-      return;
-    }
-    queue.start();
-    hasStarted = true;
-  });
+  function startOrResume() {
+    if (queue.isPaused()) queue.resume();
+    else if (queue.queuedCount()) queue.start();
+    else fileInput.click();
+  }
+  startBtn.addEventListener("click", startOrResume);
+  albumSelect.setAttribute("aria-label","目标相册");
+  visibilitySelect.setAttribute("aria-label","上传可见性");
+  concurrencySelect.setAttribute("aria-label","并发数");
+  tagsInput.setAttribute("aria-label","本批图片标签");
 
   // ---------- 队列区 ----------
 
@@ -515,7 +549,6 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
   const clearQueueBtn = h("button.btn.sm", { type: "button", text: "清空队列" });
   clearQueueBtn.addEventListener("click", () => {
     queue.clearAll();
-    hasStarted = false;
   });
   const barInner = h("i", { style: { width: "0%" } });
   const bar = h("div.bar-l", { style: { height: "8px" } }, barInner);
@@ -523,9 +556,9 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
   const etaLabel = h("span");
   const statHost = h("div.stat", { style: { marginTop: "14px" } });
   const tableHost = h("div", { style: { padding: "0", overflow: "hidden" } });
-  const retryAllBtn = h("button.btn", { type: "button", text: "重试全部失败项" });
+  const retryAllBtn = h("button.btn", { type: "button", text: "重试失败项" });
   // 一个按钮把上一轮失败清干净，省得一张张点叉
-  const clearFailedBtn = h("button.btn", { type: "button", text: "清空失败项" });
+  const clearFailedBtn = h("button.btn", { type: "button", text: "清除失败项", title: "从队列移除上传失败的记录" });
   clearFailedBtn.addEventListener("click", () => {
     const removed = queue.clearFailed();
     if (removed > 0) {
@@ -535,8 +568,8 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
       }, 1500);
     }
   });
-  const exportBtn = h("button.btn", { type: "button", text: "导出成功清单" });
-  const clearSuccessBtn = h("button.btn", { type: "button", text: "清空成功项" });
+  const exportBtn = h("button.btn", { type: "button", text: "批量获取链接" });
+  const clearSuccessBtn = h("button.btn", { type: "button", text: "清除已完成", title: "仅清除队列记录，保留已上传的图片" });
   clearSuccessBtn.addEventListener("click", () => {
     queue.clearSucceeded();
   });
@@ -569,21 +602,7 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
   pauseBtn.addEventListener("click", () => (queue.isPaused() ? queue.resume() : queue.pause()));
   barPauseBtn.addEventListener("click", () => (queue.isPaused() ? queue.resume() : queue.pause()));
   stopBtn.addEventListener("click", () => queue.stop());
-  barStartBtn.addEventListener("click", () => {
-    if (hasStarted) {
-      if (queue.stats().waiting > 0) return;
-      queue.clearAll();
-      hasStarted = false;
-      fileInput.value = "";
-      fileInput.click();
-      return;
-    }
-    if (queue.isRunning() && queue.isPaused()) queue.resume();
-    else {
-      queue.start();
-      hasStarted = true;
-    }
-  });
+  barStartBtn.addEventListener("click", startOrResume);
   retryAllBtn.addEventListener("click", () => queue.retryFailed());
   exportBtn.addEventListener("click", async () => {
     const links = queue.successLinks();
@@ -591,10 +610,7 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
       pushNotice("info", "还没有成功的上传，清单是空的。");
       return;
     }
-    // 导出 = 复制直链列表（一行一条），用户可以粘进任何地方存起来
-    const ok = await copyText(links.join("\n"));
-    if (ok) toastWithCode(`✓ 已复制 ${links.length} 条直链`, links[0] ?? "");
-    else toastError(new Error("复制失败，请检查浏览器剪贴板权限"));
+    linkDialog(queue.snapshot().flatMap(item => item.result?.url ? [{...item.result, name:item.name}] : []));
   });
 
   const noticesHost = h("div");
@@ -665,11 +681,16 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
     );
     previewGrid.replaceChildren();
     previewRefs.clear();
-    for (const item of items.slice(0, MAX_PREVIEW)) {
+    const previewPages = Math.max(1, Math.ceil(items.length / PREVIEW_PAGE_SIZE));
+    if (previewPage > previewPages) previewPage = previewPages;
+    const from = (previewPage - 1) * PREVIEW_PAGE_SIZE;
+    for (const item of items.slice(from, from + PREVIEW_PAGE_SIZE)) {
       previewGrid.append(previewItem(item));
     }
-    previewMore.textContent =
-      items.length > MAX_PREVIEW ? `只展示了前 ${MAX_PREVIEW} 张，其余 ${items.length - MAX_PREVIEW} 张在队列里继续处理。` : "";
+    mountPager(previewMore, items.length, previewPage, previewPages, PREVIEW_PAGE_SIZE, (next) => {
+      previewPage = next;
+      renderPreview();
+    });
   }
 
   function previewItem(item: QueueItem): HTMLElement {
@@ -768,15 +789,13 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
     op.dataset.mode = mode;
     const copy = h("button.btn.sm", {
       type: "button",
-      text: "复制直链",
+      text: "获取链接",
       disabled: !url,
-      title: url ? "复制这张图片的直链" : "上传成功后才有直链",
+      title: url ? "选择格式并复制链接" : "上传成功后才有直链",
       on: {
         click: async () => {
           if (!url) return;
-          const ok = await copyText(url);
-          if (ok) toastWithCode("✓ 已复制直链", url);
-          else toastError(new Error("复制失败，请检查浏览器剪贴板权限"));
+          linkDialog([{...item.result!,name:item.name}]);
         },
       },
     });
@@ -785,6 +804,8 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
         ? h("button.btn.sm", { type: "button", text: "重试", on: { click: () => queue.retry(item.id) } })
         : h("button.btn.sm.gho", { type: "button", text: "移除", on: { click: () => queue.removeItem(item.id) } });
     op.replaceChildren(copy, action);
+    const id=item.result?.id;
+    if(id && !options.ownerUid)op.append(h("button.btn.sm",{type:"button",text:"定时回收",on:{click:()=>scheduleDialog([id])}}));
   }
 
   function renderRows(): void {
@@ -794,7 +815,9 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
       tableHost.replaceChildren();
       return;
     }
-    const shown = items.slice(0, MAX_ROWS);
+    const pages = Math.max(1, Math.ceil(items.length / ROW_PAGE_SIZE));
+    if (rowPage > pages) rowPage = pages;
+    const shown = items.slice((rowPage - 1) * ROW_PAGE_SIZE, rowPage * ROW_PAGE_SIZE);
     const tbody = h("tbody");
     for (const item of shown) {
       const note = rowNote(item);
@@ -837,15 +860,12 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
     );
     const table = h("table.responsive", null, thead, tbody);
     const wrap = h("div.table-wrap", { style: { maxHeight: "260px", overflow: "auto" } }, table);
-    tableHost.replaceChildren(wrap);
-    if (items.length > MAX_ROWS) {
-      tableHost.append(
-        h("div.tip", {
-          style: { padding: "8px 10px" },
-          text: `明细只显示前 ${MAX_ROWS} 项，其余 ${items.length - MAX_ROWS} 项在后台继续处理。`,
-        }),
-      );
-    }
+    const pager = h("div.qpager", { style: { padding: "8px 10px" } });
+    mountPager(pager, items.length, rowPage, pages, ROW_PAGE_SIZE, (next) => {
+      rowPage = next;
+      renderRows();
+    });
+    tableHost.replaceChildren(wrap, pager);
   }
 
   function updateRow(item: QueueItem): void {
@@ -873,7 +893,7 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
 
     barInner.style.width = `${stats.percent}%`;
     doneLabel.replaceChildren(
-      document.createTextNode("已完成 "),
+      document.createTextNode("已处理 "),
       h("b", { style: { color: "var(--text)" }, text: formatNumber(stats.success + stats.skipped + stats.failed) }),
       document.createTextNode(` / ${formatNumber(stats.total)}`),
     );
@@ -884,7 +904,6 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
     const running = queue.isRunning();
     const paused = queue.isPaused();
     const processed = stats.total > 0 && stats.waiting === 0;
-    if (stats.total === 0) hasStarted = false;
     // 用 queuedCount 而不是 readyCount：刚选完文件的瞬间全在算哈希，
     // 这时按钮也该是可点的（点了就先置运行态，就绪后自动开传）
     const queued = queue.queuedCount();
@@ -919,16 +938,15 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
     pauseBtn.hidden = !running || processed;
     stopBtn.hidden = !running || processed;
     clearQueueBtn.hidden = running && !processed;
-    const label = `开始上传（${formatNumber(queued)} 张）`;
-    // 点过开始之后，按钮变成「重新上传」；队列全部处理完（含失败项）才可点，
-    // 点了先清空缩略图和记录，再重新选文件。
-    const startDisabled = hasStarted
-      ? !processed
-      : (running && !paused) || (!running && queued === 0 && queue.failedItems().length === 0);
-    startBtn.textContent = hasStarted ? "重新上传" : running && paused ? "继续上传" : label;
-    startBtn.disabled = startDisabled;
-    barStartBtn.textContent = hasStarted ? "重新上传" : running && paused ? "继续上传" : label;
-    barStartBtn.disabled = startDisabled;
+    const label = paused ? "继续上传" : running ? "正在上传…" :
+      queued ? "开始上传（" + formatNumber(queued) + " 张）" : "选择图片";
+    for (const button of [startBtn,barStartBtn]) {
+      button.textContent = label;
+      button.disabled = running && !paused;
+    }
+    // 整批保持同一个目标相册和可见性，防止待传文件意外公开。
+    for (const input of [albumSelect, visibilitySelect, tagsInput]) input.disabled = running;
+    barPauseBtn.hidden = !running || paused || processed;
     retryAllBtn.disabled = queue.failedItems().length === 0;
     clearFailedBtn.disabled = retryAllBtn.disabled;
     clearSuccessBtn.disabled = stats.success + stats.skipped === 0;
@@ -939,11 +957,14 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
     const hasReselect = stats.needsReselect > 0;
     // 这句每次更新都会重写，所以「访客」那一版也写在这里——
     // 写进初始值里会被紧接着的这次更新覆盖掉
+    settingsTip.classList.toggle("public-warning",!!options.guest || settings.visibility==="public");
     settingsTip.textContent = hasReselect
       ? `${stats.needsReselect} 张需要重新选择文件（刷新后文件需要重新选）。`
       : options.guest
-        ? "刷新页面会清空这张清单；未登录上传的图片统一归入本站的「访客相册」，并记录上传来源。"
-        : "刷新页面会清空这张清单；相册、标签、并发这些设置会记住。";
+        ? "访客上传的图片将公开显示，站点会记录上传来源。请勿上传敏感内容。"
+        : settings.visibility==="public"
+          ? "持有公开直链的人可查看和保存图片。含个人信息的图片建议设为私有。"
+          : "私有图片不会出现在公开广场。创建分享后，获得访问权限的人也能查看。";
   }
 
   function renderAll(): void {
@@ -966,6 +987,14 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
     if (wasConnected && !root.isConnected) return;
     refreshHint();
   });
+  let progressFrame = 0;
+  function scheduleProgress() {
+    if (progressFrame) return;
+    progressFrame = requestAnimationFrame(()=>{
+      progressFrame = 0;
+      if(!destroyed) updateProgress();
+    });
+  }
   const unsubscribe = queue.subscribe((event) => {
     if (destroyed) return;
     // 页面切走后旧面板还挂在队列上：必须在第一次事件时断开，
@@ -984,7 +1013,7 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
         if (!item) break;
         updateRow(item);
         updatePreviewItem(item);
-        updateProgress();
+        scheduleProgress();
         break;
       }
       case "state": {
@@ -1059,15 +1088,13 @@ export function createUploadPanel(options: UploadPanelOptions = {}): UploadPanel
   document.addEventListener("dragover", preventDrop);
   document.addEventListener("drop", preventDrop);
 
-  void queue.hydrate().then(() => {
-    if (!destroyed) renderAll();
-  });
   renderAll();
 
   /** 拆掉面板的全部订阅与全局监听；重复调用无副作用。 */
   function detach(): void {
     if (destroyed) return;
     destroyed = true;
+    cancelAnimationFrame(progressFrame);
     if (noticeTimer !== undefined) window.clearTimeout(noticeTimer);
     unsubscribe();
     stateUnsubscribe();

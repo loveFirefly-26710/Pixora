@@ -404,7 +404,7 @@ fn rewrite_placeholders(dialect: Dialect, sql: &str) -> String {
             '-' if chars.peek() == Some(&'-') => {
                 // 行注释拷到行尾，里面的问号不是占位符
                 out.push(ch);
-                while let Some(inner) = chars.next() {
+                for inner in chars.by_ref() {
                     out.push(inner);
                     if inner == '\n' {
                         break;

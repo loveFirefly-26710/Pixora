@@ -1,7 +1,7 @@
 # Pixora 应用镜像。
 #
 # 多阶段构建：构建阶段装 musl 目标并编译出静态链接的二进制，
-# 运行阶段用 scratch —— 最终镜像 20MB 上下，冷启动毫秒级。
+# 运行阶段提供 FTP(S) 和 SFTP 所需的固定传输客户端。
 #
 # 本机不需要装 musl 目标：本地开发用 msvc/gnu 目标跑 `cargo run`，
 # 出镜像时才进容器编 musl（交叉编译交给 Docker）。
@@ -44,17 +44,17 @@ RUN cd web && npm ci
 COPY web ./web
 RUN cd web && npm run build
 
-RUN cargo build --release --target "$(cat /tmp/musl-target)"
+RUN cargo build --locked --release --target "$(cat /tmp/musl-target)"
 
 # ---------- 运行阶段 ----------
-FROM scratch
+FROM alpine:3.22
+RUN apk add --no-cache ca-certificates curl openssh-client
 
 LABEL org.opencontainers.image.title="Pixora" \
       org.opencontainers.image.description="自托管的图片托管服务：单二进制、内容寻址、低内存占用" \
       org.opencontainers.image.licenses="MIT"
 
 COPY --from=build /src/target/*/release/pixora /pixora
-COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 
 ENV TZ=Asia/Shanghai \
     PIXORA_DATA_DIR=/data \

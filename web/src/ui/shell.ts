@@ -1,17 +1,11 @@
-/**
- * 应用外壳：顶部导航 + 左侧边栏（≥1024px）+ 底部 tab（<1024px）。
- *
- * 顶栏只放四样东西：图标（点回广场）、搜索框、账号（登录按钮或头像）、API 文档。
- * 页面之间的导航走侧边栏；窄屏收进底部 tab——不再有 ☰ 抽屉，
- * 同一个入口两套形态只会让人猜「导航到底在哪」。
- *
- * 三种形态的 DOM 一次建好，之后只切 class 与高亮，不重建——
- * 重建会让移动端的滚动位置出问题。
- */
-
+import {openModal as indexModal} from "../core/modal";
+import {shareAlert,startShareAlerts} from "./share-alerts";
+import {aboutSite} from "./preferences";
+import {accountLabel} from "../core/state";
+import {navIcon} from "./nav-icon";
 import { h, mount } from "../core/dom";
 import { currentPath, navigate } from "../core/router";
-import { getState, impersonator, isAdmin, loadSite, setUser, subscribe } from "../core/state";
+import { getState, impersonator, isAdmin, setUser, subscribe } from "../core/state";
 import { request } from "../core/api";
 import { absUrl } from "../core/config";
 import { toast, toastError } from "../core/toast";
@@ -19,50 +13,7 @@ import { currentTheme, toggleTheme } from "../core/theme";
 import { preloadMusic } from "../core/music";
 import { BUILTIN_AVATAR, brandLockup, MOON_ICON, SUN_ICON } from "./brand";
 import { mountMusicPanel, musicControl } from "./music-player";
-
-export interface NavItem {
-  path: string;
-  label: string;
-  icon: string;
-  /** 匹配前缀，`/albums` 命中 `/albums/7` */
-  match?: string[];
-  adminOnly?: boolean;
-}
-
-const PLAZA: NavItem = { path: "/", label: "广场", icon: "◍", match: ["/", "/plaza"] };
-const ALBUMS: NavItem = { path: "/albums", label: "相册", icon: "▤", match: ["/albums"] };
-const UPLOAD: NavItem = { path: "/upload", label: "上传", icon: "＋", match: ["/upload"] };
-const MINE: NavItem = { path: "/account", label: "我的", icon: "◇", match: ["/account"] };
-
-/** 侧边栏的「用户中心」。广场不在这里：顶栏的品牌图标就是回广场的入口。 */
-const USER_NAV: NavItem[] = [
-  ALBUMS,
-  UPLOAD,
-  { path: "/account", label: "账号信息", icon: "◇", match: ["/account"] },
-  { path: "/account/security", label: "安全", icon: "🔒", match: ["/account/security"] },
-  { path: "/account/api", label: "API Token", icon: "🔑", match: ["/account/api"] },
-  { path: "/account/terms", label: "服务调整 · 服务条款", icon: "📄", match: ["/account/terms"] },
-  { path: "/recycle", label: "回收站", icon: "🗑", match: ["/recycle"] },
-];
-const ADMIN_NAV: NavItem[] = [
-  { path: "/admin/users", label: "用户管理", icon: "👥", match: ["/admin/users"] },
-  { path: "/admin/storage", label: "存储管理", icon: "💾", match: ["/admin/storage"] },
-  { path: "/admin/storage-policy", label: "存储策略", icon: "⚖", match: ["/admin/storage-policy"] },
-  { path: "/admin/quota", label: "配额与容量", icon: "📊", match: ["/admin/quota"] },
-  { path: "/admin/ip", label: "IP 黑名单", icon: "🛡", match: ["/admin/ip"] },
-  { path: "/admin/logs", label: "系统日志", icon: "📋", match: ["/admin/logs"] },
-  { path: "/admin/sessions", label: "会话记录", icon: "🔐", match: ["/admin/sessions"] },
-  { path: "/admin/settings", label: "系统设置", icon: "⚙", match: ["/admin/settings"] },
-  { path: "/admin/terms", label: "服务条款", icon: "📄", match: ["/admin/terms"] },
-];
-
-const ABOUT_NAV: NavItem[] = [{ path: "/docs/api", label: "API 文档", icon: "📘", match: ["/docs"] }];
-
-/** 维护模式下非管理员没有写入口。 */
-function readOnlySite(): boolean {
-  return Boolean(getState().site?.maintenance?.enabled) && !isAdmin();
-}
-
+import {type NavItem, sections, currentEntry, tabs, canUpload, openDirectory, workspace, albums, account, plaza} from "./navigation";
 let refs: {
   shell: HTMLElement;
   navbar: HTMLElement;
@@ -80,59 +31,11 @@ let refs: {
  * 直接盯顶栏自己的尺寸更稳，粘性侧栏与歌单抽屉都靠这个变量对齐。
  */
 let navResizeObserver: ResizeObserver | null = null;
-
-/**
- * 当前路径命中的、最长的那条 match。
- *
- * 只有它对应的条目该高亮：`/account` 与 `/account/security` 是前缀关系，
- * 「谁 startsWith 谁」会让「账号信息」和「安全」同时亮着。
- * 取最长匹配之后，路径越具体，亮的条目就越具体。
- */
-function bestMatch(): string | null {
-  const path = currentPath();
-  let best: string | null = null;
-  const all = [...USER_NAV, ...ADMIN_NAV, ...ABOUT_NAV, PLAZA, ALBUMS, UPLOAD, MINE];
-  for (const item of all) {
-    for (const prefix of item.match ?? [item.path]) {
-      if (path.startsWith(prefix) && (best === null || prefix.length > best.length)) best = prefix;
-    }
-  }
-  return best;
+function navLink(item:NavItem){
+  const active=currentEntry()===item;
+  return h("a",{href:"#"+item.path,class:active?"on":"","aria-current":active?"page":null,"data-nav":item.path},
+    navIcon(item.icon),h("span",{text:item.label}));
 }
-
-/**
- * 顶部主入口的高亮只看本层路径。
- *
- * bestMatch 把 `/` 当成广场的前缀，登录页、账号页也会命中 `/`；
- * 侧栏没有广场这一项所以以前没暴露，顶栏和底栏加上广场之后就会
- * 让「广场」在任何页面都亮着。这里单独判根路径。
- */
-function topnavActive(item: NavItem): boolean {
-  const path = currentPath();
-  if (item.path === "/") return path === "/" || path === "/plaza";
-  return path === item.path || path.startsWith(`${item.path}/`);
-}
-
-/**
- * 导航链接的地址。
- *
- * 广场（首页）写站点根 `/`：`#/` 与 `/` 是同一个页面，但地址栏里多一段
- * `#/` 既不好看也不好转述；其余页面仍是 hash 路由（单二进制部署不用配 rewrite）。
- */
-export function navHref(path: string): string {
-  return path === "/" ? "/" : `#${path}`;
-}
-
-function navLink(item: NavItem): HTMLElement {  const best = bestMatch();
-  const isActive = best !== null && (item.match ?? [item.path]).includes(best);
-  return h("a", {
-    href: navHref(item.path),
-    class: isActive ? "on" : "",
-    "data-nav": item.path,
-  }, h("span", { text: item.icon }), h("span", { text: item.label }));
-}
-
-/** 顶栏。品牌 + 主入口 + 搜索 + 主题/账号，别的一律不放。 */
 export function renderNavbar(): HTMLElement {
   const user = getState().user;
   // 顶栏照常留着：它是回广场的入口（登录页上的品牌不是链接），也带着账号菜单
@@ -158,64 +61,21 @@ export function renderNavbar(): HTMLElement {
   });
   logo.append(brandLockup(name));
 
-  // 主入口只放广场、相册、上传：账号与后台在头像里，侧栏负责其余入口。
   // 维护期间非管理员没有上传入口，避免点进去只收到 503。
-  const readOnly = readOnlySite();
-  const topnav = h("nav.topnav", { "aria-label": "主导航" });
-  for (const item of [PLAZA, ALBUMS, UPLOAD]) {
-    if (item === UPLOAD && readOnly) continue;
-    const isActive = topnavActive(item);
-    topnav.append(
-      h("a", {
-        href: navHref(item.path),
-        class: isActive ? "on" : "",
-        "aria-current": isActive ? "page" : null,
-        text: item.label,
-      }),
-    );
+  const path=currentPath();
+  const manage=path.startsWith("/admin/")&&isAdmin();
+  const inside=user&&!isStandalone(path);
+  navbar.append(logo);
+  if(inside){
+    navbar.classList.add("px-nav");
+    navbar.append(h("span.px-crumb",{text:currentEntry()?.label??(path==="/upload"?"上传图片":"")}),
+      h("span.spacer"),
+      h("button.px-find",{type:"button","aria-label":"功能索引与搜索","aria-keyshortcuts":"Control+k Meta+k",on:{click:openDirectory}},
+        h("span",{text:"☰"}),h("span",{text:isAdmin()?"搜索功能、图片或用户":"搜索功能或图片"}),h("kbd",{text:"Ctrl K"})));
+  }else{
+    navbar.append(h("span.spacer"));
+    if(!isStandalone(path))navbar.append(h("a.btn.gho",{href:"#/plaza",text:"公开广场"}));
   }
-  navbar.append(logo, topnav);
-
-  // 搜索框固定在顶栏（不再只在广场与相册页出现）：在哪儿搜都落到当前板块的结果页
-  const path = currentPath();
-  const target = path.startsWith("/albums") ? "/albums" : "/";
-  const input = h("input", { type: "search", placeholder: "搜索标签、关键词…", "aria-label": "搜索" });
-  // 回填当前查询串：刷新或前进后退后，搜索框和地址栏说同一件事
-  const query = new URLSearchParams(location.hash.split("?")[1] ?? "").get("q");
-  if (query) input.value = query;
-  const clear = h("button.search-clear", {
-    type: "button",
-    text: "×",
-    "aria-label": "清除搜索",
-    title: "清除搜索",
-  });
-  clear.hidden = !query;
-  const submitButton = h("button.search-submit", {
-    type: "submit",
-    text: "搜索",
-    "aria-label": "搜索",
-  });
-  const submitSearch = () => {
-    const keyword = input.value.trim();
-    // 保留当前板块的标签、排序等筛选，只替换关键词；这样在广场里按标签
-    // 筛选后再搜索，不会把标签条件悄悄丢掉。
-    const params = new URLSearchParams(location.hash.split("?")[1] ?? "");
-    if (keyword) params.set("q", keyword);
-    else params.delete("q");
-    const queryString = params.toString();
-    navigate(queryString ? `${target}?${queryString}` : target);
-  };
-  const form = h("form.search", { role: "search" }, "⌕", input, submitButton, clear);
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    submitSearch();
-  });
-  clear.addEventListener("click", () => {
-    input.value = "";
-    submitSearch();
-    input.focus();
-  });
-
   const dark = currentTheme() === "dark";
   const actionLabel = dark ? "切换到萤昼主题" : "切换到夜航主题";
   const themeButton = h("button.theme-toggle", {
@@ -229,39 +89,28 @@ export function renderNavbar(): HTMLElement {
 
   const navActions = h("div.nav-actions", null);
   if (getState().site?.music?.enabled) navActions.append(musicControl());
-  navActions.append(themeButton);
-  if (user) {
-    // 管理后台的入口只在头像下拉里：顶栏再多一个按钮，和「账号」挤在一起
-    // 反而让人分不清点哪个
+  navActions.append(h("button.btn.sm.site-directory",{type:"button",title:"按类别查找页面","aria-haspopup":"dialog",text:"页面索引",on:{click:showPageIndex}}));
+  navActions.append(h("button.btn.sm.px-about",{type:"button","aria-label":"关于站点","aria-haspopup":"dialog",title:"站点介绍与反馈",text:"关于站点",on:{click:aboutSite}}),themeButton);
+  if(inside)navActions.append(shareAlert());
+  if(user?.invitations)navActions.append(h("a.btn.sm.invite-badge",{href:"#/teams","aria-label":"待处理团队邀请 "+user.invitations},h("span",{text:"邀请 "}),user.invitations));
+  if(user){
+    if(inside&&manage)navActions.append(h("a.btn",{href:"#/plaza",text:"查看前台"}));
+    else if(inside&&canUpload()&&path!=="/upload")navActions.append(h("a.btn.pri",{href:"#/upload",text:"上传图片"}));
     navActions.append(userMenu(user));
-  } else {
-    // 未登录只留一个入口，注册挪进登录页（右下角）。
-    // 游客看到两个按钮会先纠结「我该点哪个」，而这两步的落点本来就是同一个表单。
-    navActions.append(h("a.btn.pri", { href: "#/login", text: "登录" }));
+  }else{
+    navActions.append(h("a.btn.gho.sm",{href:"#/docs/api",text:"接入文档"}),h("a.btn.pri",{href:"#/login",text:"登录"}));
   }
-  navActions.append(h("a.btn.gho.sm", { href: "#/docs/api", text: "API 文档" }));
-
-  navbar.append(h("span.spacer"), form, navActions);
-
+  navbar.append(navActions);
   return navbar;
 }
-
-/**
- * 顶栏的账号区：头像 + 悬停下拉。
- *
- * 点头像直接进「我的相册」——那是日常用得最多的一页（上去就是看图的）；
- * 鼠标停在头像上（或键盘 Tab 进来）展开一串去处：账号信息、我的相册、
- * 管理后台（管理员）、退出登录。退出登录从侧边栏挪到这里——它是账号级动作，
- * 和侧边栏那些「去哪一页」不是一类。
- */
 function userMenu(user: NonNullable<ReturnType<typeof getState>["user"]>): HTMLElement {
   const menu = h(
     "div.menu",
     null,
-    h("div.who", null, avatarNode("sm"), h("span", { text: user.email })),
-    h("a", { href: "#/account", text: "账号信息" }),
-    h("a", { href: "#/albums", text: "我的相册" }),
-    isAdmin() ? h("a", { href: "#/admin/users", text: "管理后台" }) : null,
+    h("div.who", null, avatarNode("sm"), h("span", { text: accountLabel(user) })),
+    h("a",{href:"#/account",text:"个人设置"}),
+    h("button.mobile-directory",{type:"button",text:"页面索引",on:{click:showPageIndex}}),
+    isAdmin()?h("a",{href:currentPath().startsWith("/admin/")?"#/workspace":"#/admin/operations",text:currentPath().startsWith("/admin/")?"个人图库":"管理后台"}):null,
     h("button", { type: "button", "data-act": "logout", text: "退出登录" }),
   );
   return h(
@@ -270,9 +119,9 @@ function userMenu(user: NonNullable<ReturnType<typeof getState>["user"]>): HTMLE
     h(
       "a.avatar",
       {
-        href: "#/albums",
+        href: "#/account",
         class: user.role === "admin" ? "admin" : "",
-        "aria-label": "我的相册",
+        title:accountLabel(user),"aria-label": "个人设置",
       },
       avatarNode("md"),
     ),
@@ -291,10 +140,7 @@ function userMenu(user: NonNullable<ReturnType<typeof getState>["user"]>): HTMLE
  */
 const warnedAvatars = new Set<string>();
 
-/**
- * 站点默认头像。配了合集就从里面随机挑一张，挑中的记在 sessionStorage，
- * 同一个会话里翻页不变。换个会话再挑，没设头像的账号不至于全顶着一张图。
- */
+/** 账号固定选用一张，避免刷新或更换浏览器时变成另一张头像。 */
 function siteDefaultAvatar(): string {
   const site = getState().site;
   const pool = (site?.default_avatars ?? [])
@@ -302,17 +148,10 @@ function siteDefaultAvatar(): string {
     .filter(Boolean);
   if (pool.length === 1) return pool[0];
   if (pool.length > 1) {
-    const key = "pixora.default-avatar";
-    try {
-      const saved = sessionStorage.getItem(key);
-      if (saved && pool.includes(saved)) return saved;
-      const picked = pool[Math.floor(Math.random() * pool.length)];
-      sessionStorage.setItem(key, picked);
-      return picked;
-    } catch {
-      // 隐私模式下 sessionStorage 可能直接抛错：退回当次随机
-      return pool[Math.floor(Math.random() * pool.length)];
-    }
+    // Select consistently per account, including after switching devices.
+    let seed=0;
+    for(const ch of getState().user?.uid??"")seed=(Math.imul(seed,31)+ch.charCodeAt(0))>>>0;
+    return pool[seed%pool.length];
   }
   return absUrl(site?.default_avatar).trim();
 }
@@ -353,7 +192,7 @@ export function avatarNode(size: "md" | "sm"): HTMLElement {
   // 写成普通属性会被 setAttribute 成一段字符串
   return h("img.avatar-img", {
     class: size === "sm" ? "sm" : "",
-    src: url,
+    src: url,referrerPolicy:"no-referrer",
     alt: "",
     on: {
       error: (event: Event) => {
@@ -375,28 +214,30 @@ export function avatarNode(size: "md" | "sm"): HTMLElement {
  * 站点默认头像放在 `/site` 里下发而不是注册时写进用户行：管理员换一张，
  * 所有没设头像的账号立刻跟着换。三级都空不了，所以调用方拿到的永远是一张图。
  */
-export function avatarUrl(user: { avatar?: string | null } | null): string {
+export function avatarUrl(user: { email?:string;avatar?: string | null } | null): string {
   const siteDefault = siteDefaultAvatar();
   if (!user) return siteDefault || BUILTIN_AVATAR;
   // 自己的头像有两种形态：外链原样用；传进图库的那种存的是站内相对路径
   // （`/images/xxx.png`），同源部署直接用。
-  return absUrl(user.avatar).trim() || siteDefault || BUILTIN_AVATAR;
+  const qq=user.email?.match(/^([1-9]\d{4,11})@qq\.com$/i);
+  return absUrl(user.avatar).trim() || (qq&&"https://q1.qlogo.cn/g?b=qq&nk="+qq[1]+"&s=100") || siteDefault || BUILTIN_AVATAR;
 }
 
 export function renderTabbar(): HTMLElement {
   const tabbar = h("nav.tabbar", { "aria-label": "主导航" });
   if (isStandalone(currentPath())) return tabbar;
   const user = getState().user;
-  const items = user
-    ? [PLAZA, ALBUMS, ...(readOnlySite() ? [] : [UPLOAD]), MINE]
-    : [PLAZA, { ...ALBUMS }, MINE];
+  if(!user)return tabbar;
+  const items=currentPath().startsWith("/admin/")&&isAdmin()
+    ? [sections(true)[0]![1][0]!,sections(true)[1]![1][0]!,workspace,account]
+    : [workspace,albums,plaza,account];
   for (const item of items) {
-    const isActive = topnavActive(item);
+    const isActive = currentEntry()===item;
     tabbar.append(
       h(
         "a.it",
-        { href: navHref(item.path), class: isActive ? "on" : "", "aria-current": isActive ? "page" : null },
-        h("span.ic", { text: item.icon }),
+        { href: "#"+item.path, class: isActive ? "on" : "", "aria-current": isActive ? "page" : null },
+        navIcon(item.icon),
         h("span", { text: item.label }),
       ),
     );
@@ -404,20 +245,7 @@ export function renderTabbar(): HTMLElement {
   return tabbar;
 }
 
-/**
- * 侧边栏。游客没有（广场页由顶栏与搜索框自足），登录后才有导航可讲。
- *
- * 广场页也不显示：那一页是「浏览」的入口，一进来就压一条导航栏反而挡图。
- * 顶栏的品牌图标与底部 tab 都能回广场，不缺这一个入口。
- */
-/**
- * 整页式页面：登录、注册、找回密码这些。
- *
- * 它们自带品牌与表单，占满整屏；此时把侧栏与底部 tab 摆出来，等于在别人的
- * 表单旁边挂着导航——尤其是已登录的人点开邮件里的重置链接，左边一列后台
- * 入口看着就很怪。
- */
-const STANDALONE_PATHS = ["/login", "/register", "/reset-password", "/suspended", "/install"];
+const STANDALONE_PATHS = ["/login", "/register", "/reset-password", "/suspended", "/install", "/password-required", "/complete-signup"];
 
 function isStandalone(path: string): boolean {
   return STANDALONE_PATHS.includes(path);
@@ -427,18 +255,13 @@ function renderSidebar(): HTMLElement | null {
   const user = getState().user;
   if (!user) return null;
   const path = currentPath();
-  if (path === "/" || path === "/plaza") return null;
-  if (isStandalone(path)) return null;
-
-  const sidebar = h("nav.sidebar", { "aria-label": "侧边导航" });
-  const visibleUserNav = readOnlySite()
-    ? USER_NAV.filter((item) => item.path !== UPLOAD.path)
-    : USER_NAV;
-  const groups: Array<[string, NavItem[]]> = [
-    ["用户中心", visibleUserNav],
-    ["管理后台", isAdmin() ? ADMIN_NAV : []],
-    ["关于", ABOUT_NAV],
-  ];
+  if(isStandalone(path))return null;
+  const sidebar=h("nav.sidebar.px-side",{"aria-label":"侧边导航"});
+  const admin=path.startsWith("/admin/")&&isAdmin();
+  if(isAdmin())sidebar.append(h("div.px-switch",null,
+    h("a",{href:"#/workspace",text:"个人图库",class:admin?"":"active"}),
+    h("a",{href:"#/admin/operations",text:"管理后台",class:admin?"active":""})));
+  const groups=sections();
   for (const [title, items] of groups) {
     if (items.length === 0) continue;
     sidebar.append(h("div.grp", { text: title }));
@@ -448,25 +271,20 @@ function renderSidebar(): HTMLElement | null {
   return sidebar;
 }
 
-/**
- * 退出登录。
- *
- * 服务端登出是幂等的（没有会话也返回成功），所以这里不纠结失败：
- * 本地状态一定要清干净，否则用户点了「退出」却还看着自己的页面。
- */
+let signingOut = false;
 export async function logoutNow(): Promise<void> {
+  if (signingOut) return;
+  signingOut = true;
   try {
     await request("/auth/logout", { method: "POST" });
-  } catch (err) {
-    toastError(err);
+    setUser(null);
+    // 清除内存中的上传队列、弹窗和代管资料。
+    location.replace("/#/login");
+    location.reload();
+  } catch {
+    signingOut = false;
+    toast("未能确认退出。请检查网络后重试，公用设备请勿直接离开。", { danger: true, duration: 6000 });
   }
-  setUser(null);
-  // 站点信息按身份下发：访客那套上传额度与 CSRF Cookie 只在未登录时有。
-  // 不重拉的话，退出登录后的人手里还是「登录用户看到的那份 /site」,
-  // 广场上的游客上传面板和上传许可都不会亮起来
-  void loadSite();
-  navigate("/login", { replace: true });
-  toast("已退出登录");
 }
 
 /** 顶栏与头像下拉里的退出按钮走事件委托，避免每处各绑一次。 */
@@ -527,7 +345,7 @@ export function mountShell(root: HTMLElement): HTMLElement {
 
   // 提示条放在 outlet 之外：路由每次切换都会清空 outlet，
   // 放在里面的话「你正在以别人身份登录」这条提示会被一起清掉
-  const shell = h("div.shell", null, sidebar, h("div.shell-body", null, banner, outlet));
+  const shell = h("div.shell", null, sidebar, h("div.shell-body", null, banner, outlet,h("footer.px-index-footer",null,h("button.btn.gho.sm",{text:"页面索引",on:{click:showPageIndex}}),h("a",{href:"#/docs/api",text:"API 文档"}))));
   root.replaceChildren(navbar, shell, tabbar);
 
   refs = { shell, navbar, sidebar, tabbar, outlet, banner };
@@ -544,7 +362,13 @@ export function mountShell(root: HTMLElement): HTMLElement {
   window.addEventListener("resize", () => {
     if (refs) syncNavHeight(refs.navbar);
   });
+  document.addEventListener("keydown",e=>{
+    if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"&&getState().user&&!isStandalone(currentPath())){
+      e.preventDefault();openDirectory();
+    }
+  });
   subscribe(() => refreshNav());
+  startShareAlerts();
   return outlet;
 }
 
@@ -558,6 +382,8 @@ function refreshBanner(): void {
   }
   const info = impersonator();
   if (info) nodes.push(impersonationBanner(info, () => void stopImpersonation()));
+  const section=getState().user?tabs():null;
+  if(section)nodes.push(section);
   mount(refs.banner, ...nodes);
 }
 
@@ -617,9 +443,10 @@ export function refreshNav(): void {
   refs.tabbar.replaceWith(tabbar);
   refs.tabbar = tabbar;
 
-  if (refs.sidebar) refs.sidebar.remove();
+  const scroll=refs.sidebar?.scrollTop??0;
+  refs.sidebar?.remove();
   refs.sidebar = renderSidebar();
-  if (refs.sidebar) refs.shell.prepend(refs.sidebar);
+  if(refs.sidebar){refs.shell.prepend(refs.sidebar);refs.sidebar.scrollTop=scroll;}
 
   refreshBanner();
 }
@@ -659,28 +486,12 @@ export function userViewBanner(
     h(
       "div",
       { style: { flex: "1", minWidth: "200px", fontSize: "13px", color: "var(--purple)" } },
-      h("b", { text: `正在查看用户 u_${uid}（${email}）的空间` }),
+      h("b", { text: `正在查看用户 ${email.includes("@")?accountLabel({email}):uid} 的空间` }),
       h("div", { style: { fontSize: "12px", marginTop: "2px" }, text: "管理员自身相册已隐藏 · 本次访问已记录审计日志" }),
     ),
     h("button.btn.sm", { type: "button", text: "切换用户", on: { click: onSwitch } }),
     h("button.btn.sm", { type: "button", text: "退出用户视图", on: { click: onExit } }),
   );
-}
-
-export { PLAZA, ALBUMS, UPLOAD, MINE, ADMIN_NAV, USER_NAV, ABOUT_NAV };
-
-/**
- * 侧边栏那几组入口的完整清单（窄屏没有侧边栏时，账号页拿它当目录）。
- *
- * 分组与顺序跟侧边栏一致：手机上的「我的」页要把同样的去处摆出来，
- * 否则后台那些页面（用户管理、存储、配额、日志、设置）在手机上根本进不去。
- */
-export function navGroups(): Array<[string, NavItem[]]> {
-  return [
-    ["用户中心", USER_NAV],
-    ["管理后台", isAdmin() ? ADMIN_NAV : []],
-    ["关于", ABOUT_NAV],
-  ];
 }
 
 /**
@@ -712,7 +523,7 @@ export function impersonationBanner(
     h(
       "div",
       { style: { flex: "1", minWidth: "200px", fontSize: "13px", color: "var(--warning)" } },
-      h("b", { text: `你正在以 u_${info.uid}（${info.email}）的身份登录` }),
+      h("b", { text: `你正在以 ${accountLabel(info)} 的身份登录` }),
       h("div", {
         style: { fontSize: "12px", marginTop: "2px" },
         text: "这是管理员免登录切换：当前操作都算在对方名下。刷新页面后仍可切回。",
@@ -739,4 +550,96 @@ export function topBanner(): HTMLElement | null {
   const info = impersonator();
   if (!info) return null;
   return impersonationBanner(info, () => void stopImpersonation());
+}
+
+function showPageIndex() {
+  type Link = { label: string; path: string; icon: string; keywords?: string };
+  const { user, site } = getState();
+  const groups: { scope: string; title: string; items: Link[] }[] = [];
+  function addSections(manage: boolean) {
+    const scope = manage ? "管理后台" : "个人图库";
+    for (const [title, rows] of sections(manage)) {
+      const items: Link[] = [];
+      for (const row of rows) {
+        if (["/plaza", "/docs/api"].includes(row.path)) continue;
+        const same = row.tabs.find(tab => tab.path === row.path);
+        items.push({ ...row, keywords: [row.keywords, same?.label, same?.keywords].join(" ") });
+        for (const tab of row.tabs) {
+          if (tab.path !== row.path) items.push({ ...tab, icon: tab.icon || row.icon });
+        }
+      }
+      if (!manage && rows.includes(workspace)) {
+        if (canUpload()) items.push({ label: "上传图片", path: "/upload", icon: "↑", keywords: "上传队列 粘贴" });
+        items.push({ label: "图片工具", path: "/tools", icon: "⚙", keywords: "压缩 裁剪" });
+      }
+      groups.push({ scope, title, items });
+    }
+  }
+  if (user && !user.must_change_password) {
+    if (isAdmin() && currentPath().startsWith("/admin/")) addSections(true);
+    addSections(false);
+    if (isAdmin() && !currentPath().startsWith("/admin/")) addSections(true);
+  }
+  const publicLinks: Link[] = [plaza, { path: "/docs/api", label: "API 文档", icon: "≡", keywords: "接入文档" }];
+  if (!user) {
+    publicLinks.push({ path: "/login", label: "登录", icon: "◇" });
+    if (site?.registration_open) publicLinks.push({ path: "/register", label: "注册", icon: "♙" });
+    publicLinks.push({ path: "/reset-password", label: "找回密码", icon: "♢" });
+  }
+  groups.push({ scope: "公开页面", title: "公开页面", items: publicLinks });
+
+  const search = h("input.ipt", { type: "search", "aria-label": "搜索页面", placeholder: "搜索页面或功能，如分享、上传", autocomplete: "off" });
+  const summary = h("span.map-count", { role: "status" });
+  const filters = h("div.map-filters", { role: "group", "aria-label": "按区域筛选" });
+  const grid = h("div.map-grid");
+  const content = h("div.site-map", null, h("div.map-header", null, search, filters, summary), grid);
+  const dialog = indexModal({ title: "页面索引", wide: true, body: content });
+  let selected = "全部";
+  const scopes = Array.from(new Set(groups.map(g => g.scope)));
+  if (scopes.length > 1) {
+    for (const name of ["全部", ...scopes]) {
+      const button = h("button", { type: "button", text: name });
+      button.onclick = () => { selected = name; render(); };
+      filters.append(button);
+    }
+  }
+  function render() {
+    const terms = search.value.trim().toLowerCase().split(/\s+/);
+    for (const button of filters.querySelectorAll("button")) {
+      button.setAttribute("aria-pressed", String(selected === button.textContent));
+    }
+    grid.replaceChildren();
+    let total = 0;
+    const here = location.hash.slice(1) || "/plaza";
+    for (const { scope, title, items } of groups) {
+      if (selected !== "全部" && selected !== scope) continue;
+      const links = h("div.map-links");
+      for (const item of items) {
+        const keys = [scope, title, item.label, item.keywords].join(" ").toLowerCase();
+        if (!terms.every(term => keys.includes(term))) continue;
+        const active = item.path === here;
+        links.append(h("a", { href: "#" + item.path, "aria-current": active ? "page" : null,
+          title: active ? "当前页面" : title + " · " + item.label, on: { click: () => dialog.close() } },
+          navIcon(item.icon), h("span", { text: item.label })));
+        total++;
+      }
+      if (links.childElementCount) grid.append(h("section", null, h("h3", null, title,
+        title !== scope ? h("small", { text: scope }) : null), links));
+    }
+    summary.textContent = total + " 个页面";
+    if (!total) {
+      const reset = h("button.btn.sm", { type: "button", text: "清除筛选" });
+      reset.onclick = () => { selected = "全部"; search.value = ""; render(); search.focus(); };
+      grid.append(h("div.map-empty", null, "没有匹配的页面，请尝试其他关键词。", reset));
+    }
+    dialog.body.scrollTop = 0;
+  }
+  search.oninput = render;
+  search.onkeydown = event => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      grid.querySelector("a")?.click();
+    }
+  };
+  render();
 }

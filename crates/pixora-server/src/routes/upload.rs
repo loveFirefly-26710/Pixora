@@ -165,11 +165,7 @@ async fn read_small_field(
 // 端点
 // ============================================================
 
-/// 这次上传算谁头上：登录的人，或者（站点允许时）访客账号。
-///
-/// 上传结果总要有归属——配额、回收站、内容审核、按用户的频率限制全挂在账号
-/// 上——所以未登录的请求落到那个访客账号上，来源记进图片行与审计。
-/// 站点关着「允许游客上传」时按原来的规矩：401。
+/// 预检和上传均需登录。验证操作者的条款后，再对代上传目标检查状态和配额归属。
 async fn resolve_uploader(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -178,14 +174,10 @@ async fn resolve_uploader(
     target_uid: Option<&str>,
 ) -> Result<pixora_repo::model::User, Response> {
     let target_uid = target_uid.map(str::trim).filter(|value| !value.is_empty());
-    match crate::http::authenticate_optional(state, headers, ip).await {
-        Ok(Some(auth)) => {
-            if let Err(resp) = super::ensure_scope(&auth, "upload") {
-                return Err(resp);
-            }
-            if let Err(err) = crate::http::verify_csrf(Some(&auth), headers, method) {
-                return Err(crate::http::error_response(err));
-            }
+    match require_user(state, headers, ip, method).await {
+        Ok(auth) => {
+            super::ensure_scope(&auth, "upload")?;
+            ensure_upload_terms(state, &auth.user).await.map_err(crate::http::error_response)?;
             let actor = auth.user;
             // 管理员在「用户视图」里代目标用户上传：配额、限流、相册归属都算对方的。
             // 这不是登录切换，审计里会留一条跨用户操作记录。
@@ -203,41 +195,32 @@ async fn resolve_uploader(
                         }
                         Err(err) => return Err(crate::http::error_response(err.into())),
                     };
-                    if !target.is_active() {
-                        return Err(crate::http::error_response(AppError::forbidden(
-                            "目标账号当前不可上传",
-                        )));
-                    }
-                    if pixora_core::guest::is_guest(&target) {
-                        return Err(crate::http::error_response(AppError::forbidden(
-                            "访客账号不能作为代上传目标",
-                        )));
-                    }
+                    ensure_upload_target(&target).map_err(crate::http::error_response)?;
                     state.audit_cross_user(actor.id, uid, "upload", ip).await;
                     return Ok(target);
                 }
             }
             Ok(actor)
         }
-        Ok(None) => {
-            if target_uid.is_some() {
-                return Err(crate::http::error_response(AppError::Unauthorized));
-            }
-            match state.guest_uploader().await {
-                // 站点开着游客上传：这时才轮到双提交校验（访客的令牌由 /site 下发）。
-                // 顺序反过来的话，关着游客上传的站点会先答 403，而正确答案是 401
-                Ok(Some(user)) => {
-                    if let Err(err) = crate::http::verify_csrf(None, headers, method) {
-                        return Err(crate::http::error_response(err));
-                    }
-                    Ok(user)
-                }
-                Ok(None) => Err(crate::http::error_response(AppError::Unauthorized)),
-                Err(err) => Err(crate::http::error_response(err)),
-            }
-        }
-        Err(err) => Err(crate::http::error_response(err)),
+        Err(response) => Err(response),
     }
+}
+
+pub(super) fn ensure_upload_target(user: &pixora_repo::model::User) -> Result<(), AppError> {
+    if !user.is_active() {
+        return Err(AppError::forbidden("目标账号当前不可上传"));
+    }
+    if pixora_core::guest::is_guest(user) {
+        return Err(AppError::forbidden("访客账号不能作为代上传目标"));
+    }
+    Ok(())
+}
+
+pub(super) async fn ensure_upload_terms(state: &AppState, user: &pixora_repo::model::User) -> Result<(), AppError> {
+    if state.terms_required(user).await? {
+        return Err(AppError::TermsRequired);
+    }
+    Ok(())
 }
 
 /// `POST /api/v1/blobs/exists` — 上传前预检。
@@ -319,7 +302,7 @@ pub async fn upload(
         Err(resp) => return resp,
     };
 
-    match collect_upload(&state, &uploader, &mut multipart, &rectx).await {
+    match collect_upload(&state, &uploader, &mut multipart, &rectx, false).await {
         Ok(Some(outcome)) => {
             finish::<serde_json::Value>(Ok(upload_payload(&outcome, csrf_of(&headers))))
         }
@@ -550,13 +533,20 @@ fn thumb_reader(bytes: Vec<u8>) -> Box<dyn tokio::io::AsyncRead + Send + Unpin> 
 }
 
 /// 单文件上传：`/upload`。
-async fn collect_upload(
+pub(super) async fn collect_upload(
     state: &Arc<AppState>,
     user: &pixora_repo::model::User,
     multipart: &mut Multipart,
     ctx: &crate::http::RequestContext,
+    private_only: bool,
 ) -> Result<Option<UploadOutcome>, AppError> {
     let mut form = collect_form(state, user, multipart).await?;
+    if private_only && form.parts.reuse_existing {
+        return Err(AppError::bad_request("V2 不能复用已有的公开图片记录"));
+    }
+    if private_only && form.parts.visibility != visibility::PRIVATE {
+        return Err(AppError::forbidden("V2 上传仅支持私有图片，请单独授权发布"));
+    }
     if form.files.is_empty() {
         return Ok(None);
     }
@@ -650,7 +640,7 @@ pub async fn upload_batch(
                 failed.push(serde_json::json!({
                     "index": index,
                     "code": err.code(),
-                    "message": err.message(),
+                    "message": err.client_message(),
                 }));
                 continue;
             }
@@ -669,7 +659,7 @@ pub async fn upload_batch(
             Err(err) => failed.push(serde_json::json!({
                 "index": index,
                 "code": err.code(),
-                "message": err.message(),
+                "message": err.client_message(),
             })),
         }
     }

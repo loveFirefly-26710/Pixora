@@ -24,12 +24,12 @@ export async function render(ctx: PageContext): Promise<void> {
   const next = ctx.query.get("next") ?? "/";
   const site = getState().site;
 
-  const emailInput = textInput({ placeholder: "chenyu@example.com", type: "email" });
-  const passwordField = passwordControl({ placeholder: "至少 10 位" });
+  const emailInput = textInput({ placeholder: "name@example.com", type: "email" });
+  const passwordField = passwordControl({ placeholder: "输入登录密码" });
   const passwordInput = passwordField.input;
-  // 默认勾上：下一次打开还能保持登录。公共设备上用户可以取消勾选，
-  // 取消后就是会话 Cookie（关浏览器即失效）。
-  const remember = h("input", { type: "checkbox", checked: true });
+  emailInput.autocomplete = "username";
+  passwordInput.autocomplete = "current-password";
+  const remember = h("input", { type: "checkbox" });
 
   // 第二步：6 位动态码，或一枚恢复码
   const totpInput = textInput({ placeholder: "6 位动态码或恢复码", name: "totp" });
@@ -37,7 +37,7 @@ export async function render(ctx: PageContext): Promise<void> {
   const step2Error = h("div", { style: { display: "none", marginBottom: "12px" } });
   const step1Error = h("div", { style: { display: "none", marginBottom: "12px" } });
 
-  const subtitle = h("div.auth-sub", { text: "登录后管理你的相册" });
+  const subtitle = h("div.auth-sub", { text: "登录后管理图片、相册和分享链接" });
   const submit = h("button.btn.pri.blk", { type: "submit", text: "登录" });
 
   const step1 = h(
@@ -53,7 +53,7 @@ export async function render(ctx: PageContext): Promise<void> {
         "label",
         { style: { display: "flex", alignItems: "center", gap: "6px", color: "var(--muted)" } },
         remember,
-        h("span", { text: "保持登录（下次免登录）" }),
+        h("span", { text: "在私人设备上保持登录" }),
       ),
       h("a", {
         href: "#/reset-password",
@@ -201,7 +201,7 @@ export async function render(ctx: PageContext): Promise<void> {
   const firstStepTail = h(
     "div",
     null,
-    registerRow,
+    site?.registration_open ? registerRow : null,
     oauthErrorTip(ctx.query.get("oauth_error")),
     // 第三方（GitHub / Google）：它们本来就是一次跳转，摆成按钮而不是输入框；
     // 扫码那两家（微信 / QQ）在「扫码登录」标签里
@@ -210,9 +210,9 @@ export async function render(ctx: PageContext): Promise<void> {
       ? qtip(
           "warn",
           "注册入口当前关闭",
-          "重新开放时间待定。已注册用户不受影响，照常登录使用。",
+          "已有账号可直接登录。",
         )
-      : qtip("info", null, "账号被管理员暂停或封禁时，这里会给出明确原因和申诉入口。"),
+      : null,
   );
 
   const form = h(
@@ -227,7 +227,7 @@ export async function render(ctx: PageContext): Promise<void> {
         brandLockup((getState().site?.name ?? "").trim() || "Pixora"),
       ),
       h("div.auth-eyebrow", { text: "Welcome back" }),
-      h("h1.auth-title", { text: "回到萤火" }),
+      h("h1.auth-title", { text: "欢迎回来" }),
       subtitle,
     ),
     tabs,
@@ -252,7 +252,7 @@ export async function render(ctx: PageContext): Promise<void> {
     step2.style.display = which === 2 ? "" : "none";
     backRow.style.display = which === 2 ? "" : "none";
     firstStepTail.style.display = which === 1 ? "" : "none";
-    subtitle.textContent = which === 1 ? "登录后管理你的相册" : "再填一步动态验证码";
+    subtitle.textContent = which === 1 ? "登录后管理图片、相册和分享链接" : "再填一步动态验证码";
     step1Error.style.display = "none";
     step2Error.style.display = "none";
   }
@@ -261,6 +261,12 @@ export async function render(ctx: PageContext): Promise<void> {
     event.preventDefault();
     // 手机号与扫码面板有自己的按钮；这里的回车只对账密那一步有意义
     if (step === 1 && activePanel !== "account") return;
+    if (submit.disabled) return;
+    if (!emailInput.value.trim() || !passwordInput.value) {
+      showError(step1Error, "请输入邮箱和密码。");
+      (!emailInput.value.trim() ? emailInput : passwordInput).focus();
+      return;
+    }
     const code = totpInput.value.trim();
     if (step === 2 && !code) {
       showError(step2Error, "请输入动态验证码，或改用一枚恢复码。");

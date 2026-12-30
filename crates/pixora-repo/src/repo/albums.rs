@@ -46,6 +46,7 @@ pub struct PublicAlbumChoice {
     pub name: String,
     pub slug: String,
     pub owner_uid: String,
+    pub owner_nickname:String,
     pub owner_email: String,
     pub image_count: i64,
 }
@@ -136,7 +137,10 @@ impl Repo {
             )
             .await?;
 
-        let items = rows.iter().map(Album::from_row).collect::<Result<Vec<_>>>()?;
+        let items = rows
+            .iter()
+            .map(Album::from_row)
+            .collect::<Result<Vec<_>>>()?;
         Ok(Page::new(items, total, page))
     }
 
@@ -147,10 +151,7 @@ impl Repo {
              ORDER BY sort_order ASC, id ASC",
             Album::COLUMNS
         );
-        let rows = self
-            .db
-            .fetch_all(&sql, Args::new().int(owner_id))
-            .await?;
+        let rows = self.db.fetch_all(&sql, Args::new().int(owner_id)).await?;
         rows.iter().map(Album::from_row).collect()
     }
 
@@ -161,8 +162,14 @@ impl Repo {
         let rows = self
             .db
             .fetch_all(
-                "SELECT a.id, a.name, a.slug, a.image_count, u.uid AS owner_uid, \
-                        u.email AS owner_email \
+                // 张数现算：albums.image_count 是冗余列，删图/移图的历史路径
+                // 会把它漏掉几笔，对账任务一天才跑一次。这里跟相册页的
+                // 「全部图片」用同一个口径（只数没进回收站的），两处才不会一个
+                // 显示 0 张、一个显示 11 张。
+                "SELECT a.id, a.name, a.slug, \
+                        (SELECT COUNT(*) FROM images i \
+                          WHERE i.album_id = a.id AND i.deleted_at IS NULL) AS image_count, \
+                        u.uid AS owner_uid, u.nickname AS owner_nickname, u.email AS owner_email \
                    FROM albums a JOIN users u ON u.id = a.owner_id \
                   WHERE a.visibility = 'public' AND a.deleted_at IS NULL \
                     AND u.status = 'active' \
@@ -178,6 +185,7 @@ impl Repo {
                     slug: get_str(row, "slug")?,
                     image_count: get_i64(row, "image_count")?,
                     owner_uid: get_str(row, "owner_uid")?,
+                    owner_nickname:get_str(row,"owner_nickname")?,
                     owner_email: get_str(row, "owner_email")?,
                 })
             })
@@ -191,29 +199,115 @@ impl Repo {
     /// slug 冲突不在这里吸收：让数据库的唯一约束原样抛出，调用方用
     /// [`RepoError::is_unique_violation`] 就能识别并重试；想给用户可读提示的话，
     /// 先调 [`Repo::slug_exists`] 预检。两条路径分工，不重复判断。
-    pub async fn create_album(&self, new: &NewAlbum) -> Result<Album> {
-        let now = now_ts();
-        let id = self
-            .db
-            .insert_returning_id(
-                "INSERT INTO albums (owner_id, name, slug, description, visibility, cover_blob_id, \
-                                     image_count, sort_order, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)",
-                Args::new()
-                    .int(new.owner_id)
-                    .text(&new.name)
-                    .text(&new.slug)
-                    .opt_text(new.description.clone())
-                    .text(&new.visibility)
-                    .int(new.sort_order)
-                    .text(&now)
-                    .text(&now),
-            )
+    // Serialize tree edits per owner, including simultaneous attempts to move A under B and B under A.
+    async fn tree_tx(&self, owner: i64) -> Result<sqlx::Transaction<'_, sqlx::Any>> {
+        let mut tx = self.db.pool().begin().await?;
+        sqlx::query(&self.db.sql("UPDATE users SET id=id WHERE id=?"))
+            .bind(owner)
+            .execute(&mut *tx)
             .await?;
+        Ok(tx)
+    }
 
-        self.find_album_by_id(id)
-            .await?
-            .ok_or_else(|| RepoError::NotFound(format!("新建相册 {id}")))
+    async fn tree_valid(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        owner: i64,
+        id: i64,
+        parent: Option<i64>,
+    ) -> Result<bool> {
+        let rows =
+            sqlx::query(&self.db.sql(
+                "SELECT id,parent_id,slug FROM albums WHERE owner_id=? AND deleted_at IS NULL",
+            ))
+            .bind(owner)
+            .fetch_all(&mut **tx)
+            .await?;
+        let mut tree = std::collections::HashMap::new();
+        for row in rows {
+            let key = get_i64(&row, "id")?;
+            if key == id && get_str(&row, "slug")? == DEFAULT_ALBUM_SLUG {
+                return Ok(false);
+            }
+            tree.insert(key, get_opt_i64(&row, "parent_id")?);
+        }
+        if id != 0 && !tree.contains_key(&id) {
+            return Ok(false);
+        }
+        tree.insert(id, parent);
+        for &start in tree.keys() {
+            let mut cursor = Some(start);
+            for _ in 0..8 {
+                let Some(key) = cursor else { break };
+                let Some(&next) = tree.get(&key) else {
+                    return Ok(false);
+                };
+                cursor = next;
+            }
+            if cursor.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub async fn move_album_under(&self, owner: i64, id: i64, parent: Option<i64>) -> Result<bool> {
+        let mut tx = self.tree_tx(owner).await?;
+        if id <= 0 || !self.tree_valid(&mut tx, owner, id, parent).await? {
+            return Ok(false);
+        }
+        sqlx::query_with(&self.db.sql("UPDATE albums SET parent_id=?,updated_at=? WHERE id=? AND owner_id=? AND deleted_at IS NULL"),
+            Args::new().opt_int(parent).text(now_ts()).int(id).int(owner).take())
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn create_child_album(&self, new: &NewAlbum, parent: i64) -> Result<Option<Album>> {
+        let mut tx = self.tree_tx(new.owner_id).await?;
+        if parent <= 0
+            || !self
+                .tree_valid(&mut tx, new.owner_id, 0, Some(parent))
+                .await?
+        {
+            return Ok(None);
+        }
+        let now = now_ts();
+        sqlx::query_with(&self.db.sql("INSERT INTO albums (owner_id,parent_id,name,slug,description,visibility,image_count,sort_order,created_at,updated_at) VALUES(?,?,?,?,?,?,0,?,?,?)"),
+            Args::new().int(new.owner_id).int(parent).text(&new.name).text(&new.slug).opt_text(new.description.clone())
+                .text(&new.visibility).int(new.sort_order).text(&now).text(&now).take()).execute(&mut *tx).await?;
+        let row = sqlx::query(&self.db.sql(&format!(
+            "SELECT {} FROM albums WHERE owner_id=? AND slug=? AND deleted_at IS NULL",
+            Album::COLUMNS
+        )))
+        .bind(new.owner_id)
+        .bind(&new.slug)
+        .fetch_one(&mut *tx)
+        .await?;
+        let album = Album::from_row(&row)?;
+        super::hooks::emit(&self.db, &mut tx, "album.created", album.id).await?;
+        tx.commit().await?;
+        Ok(Some(album))
+    }
+
+    pub async fn create_album(&self, new: &NewAlbum) -> Result<Album> {
+        let mut tx = self.tree_tx(new.owner_id).await?;
+        let now = now_ts();
+        sqlx::query_with(&self.db.sql("INSERT INTO albums (owner_id,name,slug,description,visibility,image_count,sort_order,created_at,updated_at) VALUES(?,?,?,?,?,0,?,?,?)"),
+            Args::new().int(new.owner_id).text(&new.name).text(&new.slug).opt_text(new.description.clone())
+                .text(&new.visibility).int(new.sort_order).text(&now).text(&now).take()).execute(&mut *tx).await?;
+        let row = sqlx::query(&self.db.sql(&format!(
+            "SELECT {} FROM albums WHERE owner_id=? AND slug=? AND deleted_at IS NULL",
+            Album::COLUMNS
+        )))
+        .bind(new.owner_id)
+        .bind(&new.slug)
+        .fetch_one(&mut *tx)
+        .await?;
+        let album = Album::from_row(&row)?;
+        super::hooks::emit(&self.db, &mut tx, "album.created", album.id).await?;
+        tx.commit().await?;
+        Ok(album)
     }
 
     /// 改名 / 改可见性 / 改排序 / 换封面。没给字段就原样保留。
@@ -292,17 +386,54 @@ impl Repo {
     }
 
     /// 移进回收站。行还在，只是不再出现在任何列表里。
-    pub async fn soft_delete_album(&self, id: i64, at: DateTime<Utc>) -> Result<()> {
-        self.db
-            .execute(
-                "UPDATE albums SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
-                Args::new().text(ts(at)).text(ts(at)).int(id),
-            )
+    pub async fn trash_empty_album(&self, owner_id: i64, id: i64) -> Result<bool> {
+        self.detach_album(owner_id, id, Utc::now(), true).await
+    }
+
+    async fn detach_album(
+        &self,
+        owner: i64,
+        id: i64,
+        at: DateTime<Utc>,
+        empty_only: bool,
+    ) -> Result<bool> {
+        let mut tx = self.tree_tx(owner).await?;
+        let mut sql=String::from("UPDATE albums SET parent_id=NULL, deleted_at=?, updated_at=? WHERE id=? AND owner_id=? AND deleted_at IS NULL AND slug<>?");
+        let mut args = Args::new()
+            .text(ts(at))
+            .text(ts(at))
+            .int(id)
+            .int(owner)
+            .text(DEFAULT_ALBUM_SLUG);
+        if empty_only {
+            sql.push_str(" AND NOT EXISTS (SELECT 1 FROM images WHERE album_id=?)");
+            args = args.int(id);
+        }
+        let n = sqlx::query_with(&self.db.sql(&sql), args.take())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if n == 1 {
+            sqlx::query(&self.db.sql(
+                "UPDATE albums SET parent_id=NULL,updated_at=? WHERE parent_id=? AND owner_id=?",
+            ))
+            .bind(ts(at))
+            .bind(id)
+            .bind(owner)
+            .execute(&mut *tx)
             .await?;
+        }
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
+    pub async fn soft_delete_album(&self, id: i64, at: DateTime<Utc>) -> Result<()> {
+        if let Some(album) = self.find_album_by_id(id).await? {
+            self.detach_album(album.owner_id, id, at, false).await?;
+        }
         Ok(())
     }
 
-    /// 从回收站恢复。
     pub async fn restore_album(&self, id: i64) -> Result<()> {
         self.db
             .execute(
@@ -417,7 +548,10 @@ impl Repo {
     /// 并发注册同一账号不会发生，但两处调用（注册流程与补偿任务）可能撞车，
     /// 所以插入失败时按唯一约束再回读一次，调用方拿到的一定是同一行。
     pub async fn insert_default_album(&self, owner_id: i64, name: &str) -> Result<Album> {
-        if let Some(existing) = self.find_album_by_slug(owner_id, DEFAULT_ALBUM_SLUG).await? {
+        if let Some(existing) = self
+            .find_album_by_slug(owner_id, DEFAULT_ALBUM_SLUG)
+            .await?
+        {
             return Ok(existing);
         }
 

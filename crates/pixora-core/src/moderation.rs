@@ -845,7 +845,7 @@ impl AppState {
                 )
                 .await
             {
-                tracing::warn!(error = %err, to = %admin.email, "内容审核上报邮件没能发出");
+                tracing::warn!(code = err.code(), user_id = admin.id, "内容审核上报邮件没能发出");
             }
         }
     }

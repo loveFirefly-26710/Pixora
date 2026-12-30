@@ -65,12 +65,12 @@ async fn ensure_install_token(
         .map(str::to_string);
     let Some(token) = header.or(from_body) else {
         return Err(crate::http::error_response(AppError::forbidden(
-            "安装口令缺失：请从服务端启动日志或数据目录的 install.token 获取",
+            "请填写安装口令。可查看 PIXORA_INSTALL_TOKEN 或数据目录中的 install.token。",
         )));
     };
     if !pixora_crypto::token::constant_time_eq(&token, &state.config.install_token) {
         return Err(crate::http::error_response(AppError::forbidden(
-            "安装口令不正确，请核对服务端启动日志或数据目录的 install.token",
+            "安装口令不正确，请核对 PIXORA_INSTALL_TOKEN 或数据目录中的 install.token。",
         )));
     }
     Ok(())
